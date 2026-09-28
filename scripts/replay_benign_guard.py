@@ -24,11 +24,11 @@ import json
 import sys
 from pathlib import Path
 
-from ath.agent.benign_guard import NOT_PROCESS_SEED, guard_from_row
+from ath.agent.benign_guard import NOT_PROCESS_SEED, guard_from_row, guard_v2_from_row
 from ath.evaluation.real_cases import read_bundle, real_cases
 
 ROOT = Path(__file__).resolve().parent.parent
-HOLDOUT = Path(r"C:\Users\shayb\Downloads\ath-holdout-v1")
+HOLDOUT = ROOT.parent.parent / "ath-holdout-v1"
 DEFAULT_RESULTS = HOLDOUT / "results-9b-colab" / "ath-results-holdout-9b-v6-ecd865890442" / "real"
 DEFAULT_BUNDLE = HOLDOUT / "bundle"
 LABEL = "SEEN CASES — dev evidence only; not a result"
@@ -68,6 +68,7 @@ def replay(results_dir: Path, bundle_dir: Path) -> list[dict]:
             raise SystemExit(f"{key}: the seed differs from the frozen manifest")
         state = row["state"]
         guard = guard_from_row(state, case.telemetry, case.case_ids)
+        guard_v2 = guard_v2_from_row(state, case.telemetry, case.case_ids)
         records.append({
             "key": key, "expected": row["scores"]["expected_decision"],
             "quadrant": (row.get("case_metadata") or {}).get("quadrant", ""),
@@ -75,7 +76,9 @@ def replay(results_dir: Path, bundle_dir: Path) -> list[dict]:
             "probes": ", ".join(state["investigation"].get("probes_run") or ()) or "none",
             "parent_retrieved": _parent_column(guard),
             "v7_guard": _v7_column(guard, row["scores"]["decision"]),
+            "v8_guard": _v7_column(guard_v2, row["scores"]["decision"]),
             "guard": guard,
+            "guard_v2": guard_v2,
         })
     return records
 
@@ -84,20 +87,22 @@ def render(records: list[dict], results_dir: Path) -> str:
     lines = [
         f"# Benign-guard replay: {LABEL}",
         "",
-        f"Rows: `{results_dir}` (operational-v6, sealed). Only the v7 guard is replayed; the",
-        "v7 prompt and menu would change the model's answers, and that cannot be replayed.",
+        f"Rows: `{results_dir}` (operational-v6, sealed). Only the guards are replayed (v7's, and",
+        "v8's guard v2); the v7/v8 prompts, menus and probes would change the model's answers,",
+        "and that cannot be replayed from v6 rows.",
         "",
-        "| Key | Quadrant | Expected | v6 decision | Probes | Parent retrieved? | v7 guard would |",
-        "|---|---|---|---|---|---|---|",
+        "| Key | Quadrant | Expected | v6 decision | Probes | Parent retrieved? | v7 guard would | v8 guard v2 would |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in records:
         lines.append(f"| {r['key']} | {r['quadrant']} | {r['expected']} | {r['v6_decision']} | "
-                     f"{r['probes']} | {r['parent_retrieved']} | {r['v7_guard']} |")
+                     f"{r['probes']} | {r['parent_retrieved']} | {r['v7_guard']} | {r['v8_guard']} |")
     lines += ["", "Guard reasons (benign rows only):", ""]
     for r in records:
         if r["guard"].get("model_disposition") == "benign" or r["guard"]["applied"]:
-            lines.append(f"- {r['key']}: {r['guard']['reason']}")
-    lines += ["", f"_{LABEL}. Any claim about operational-v7 needs a fresh holdout._", ""]
+            lines.append(f"- {r['key']}: v7: {r['guard']['reason']}")
+            lines.append(f"  - v8 guard v2: {r['guard_v2']['reason']}")
+    lines += ["", f"_{LABEL}. Any claim about operational-v7 or v8 needs a fresh holdout._", ""]
     return "\n".join(lines)
 
 

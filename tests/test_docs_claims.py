@@ -175,7 +175,11 @@ def test_the_evaluate_block_matches_a_live_evaluation(reference: str, report) ->
     assert overall, "Technical reference has no evaluate block with an OVERALL line"
     assert int(overall.group(1)) == report.total_true_positives
     assert int(overall.group(2)) == report.total_false_positives
-    assert float(overall.group(3)) == pytest.approx(report.overall_precision, abs=0.005)
+    # The CLI prints two decimals, so the printed figure is within half a unit (0.005)
+    # of the true one. 14/16 = 0.875 sits exactly on that boundary, where float error
+    # decides; the epsilon keeps the check "is this the rounded value", not "is 0.875
+    # representable".
+    assert float(overall.group(3)) == pytest.approx(report.overall_precision, abs=0.005 + 1e-9)
     prose_tp = re.search(r"\*\*(\d+) true positives\*\*", reference)
     assert prose_tp and int(prose_tp.group(1)) == report.total_true_positives
 

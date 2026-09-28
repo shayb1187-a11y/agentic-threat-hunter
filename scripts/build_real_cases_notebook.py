@@ -28,13 +28,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "notebooks" / "ath_holdout_gpu.ipynb"
+LADDER_TARGET = ROOT / "notebooks" / "ath_dev_seen_ladder_gpu.ipynb"
+LADDER = ("operational-v8a", "operational-v8b", "operational-v8c", "operational-v8d", "operational-v8")
+"""The v8 ablation rungs, in order. v6 is not rerun: its sealed holdout-v1 rows are the baseline."""
+DEV_SEEN_BANNER = (
+    "**DEV-SEEN: these cases were already evaluated and examined. Nothing this notebook "
+    "produces is a result.** It reruns the v8 ablation ladder on the holdout-v1 bundle to see "
+    "where each change helps or hurts before a fresh holdout measures it.")
+
 TESTS = ("tests/_builders.py", "tests/test_real_cases.py", "tests/test_control_plane_v6.py", "tests/test_observation_references.py",
          "tests/test_auth_execution.py", "tests/test_evidence_verification.py", "tests/test_d1_investigator.py")
+LADDER_TESTS = TESTS + ("tests/test_operational_v8.py", "tests/test_benign_guard_v2.py",
+                        "tests/fixtures/frozen_identity.json")
+"""The ladder notebook also ships and runs the v8 and guard-v2 contract tests (the v8
+tests read the frozen tool-surface fixture). The holdout notebook's set is unchanged."""
+HOLDOUT_V2_TARGET = ROOT / "notebooks" / "ath_holdout_v2_gpu.ipynb"
+HOLDOUT_V2_TESTS = LADDER_TESTS + ("tests/test_holdout_v2.py",)
+"""The holdout-v2 notebook ships the ladder set plus the holdout-v2 protocol tests."""
+HOLDOUT_V2_BANNER = (
+    "**Pre-registered holdout-v2.** One sealed primary endpoint: the primary arm against the "
+    "baseline arm, both named, with their profile hashes, in the spec and sealed in the freeze "
+    "before any model call. Every other arm is a secondary diagnostic: its full panel is "
+    "reported, and where it beats the primary that is a finding, never the conclusion.")
 
 
-def source_bundle():
+def source_bundle(tests=TESTS):
     paths = sorted((ROOT / "src" / "ath").rglob("*.py"))
-    paths += [ROOT / name for name in ("pyproject.toml", "main.py", *TESTS)]
+    paths += [ROOT / name for name in ("pyproject.toml", "main.py", *tests)]
     contents = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in paths}
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -49,8 +69,13 @@ def source_bundle():
     return bundle, hashlib.sha256(bundle).hexdigest(), source_hash
 
 
-def build(target: Path = TARGET) -> Path:
-    bundle, bundle_hash, source_hash = source_bundle()
+def build(target: Path = TARGET, ladder: tuple[str, ...] | None = None, holdout_v2: bool = False) -> Path:
+    """Build the holdout notebook, with ``ladder`` the DEV-SEEN ablation-ladder notebook, or
+    with ``holdout_v2`` the pre-registered holdout-v2 notebook (arms come from the sealed spec)."""
+    if ladder and holdout_v2:
+        raise ValueError("choose one variant")
+    bundle, bundle_hash, source_hash = source_bundle(
+        HOLDOUT_V2_TESTS if holdout_v2 else LADDER_TESTS if ladder else TESTS)
     cells = []
 
     def add(kind, source):
@@ -383,6 +408,10 @@ def build(target: Path = TARGET) -> Path:
         and the not-investigable counts together. A case ATH never detected tells you
         about detection coverage, not about the model.
     """)
+    if ladder:
+        _ladder_variant(cells, ladder)
+    if holdout_v2:
+        _holdout_v2_variant(cells)
     notebook = {"cells": cells, "metadata": {"accelerator": "GPU",
         "colab": {"name": target.name, "provenance": []},
         "kernelspec": {"display_name": "Python 3", "name": "python3"},
@@ -394,5 +423,269 @@ def build(target: Path = TARGET) -> Path:
     return target
 
 
+def _rewrite(cells, index, old, new):
+    text = "".join(cells[index]["source"])
+    assert text.count(old) == 1, f"cell {index}: {old[:60]!r}"
+    cells[index]["source"] = text.replace(old, new).splitlines(keepends=True)
+
+
+def _cell_with(cells, needle):
+    matches = [i for i, c in enumerate(cells) if needle in "".join(c["source"])]
+    assert len(matches) == 1, (needle, matches)
+    return matches[0]
+
+
+def _ladder_variant(cells, ladder):
+    title = _cell_with(cells, "# Agentic Threat Hunter")
+    _rewrite(cells, title, "# Agentic Threat Hunter — holdout-v1-windows evaluation on Colab GPU",
+             "# Agentic Threat Hunter — DEV-SEEN v8 ablation ladder on Colab GPU\n\n" + DEV_SEEN_BANNER)
+    _rewrite(cells, title, "under the frozen\noperational-v6 profile.",
+             "under each frozen v8 rung\n(operational-v8a to operational-v8, one freeze and folder per rung).")
+    _rewrite(cells, title, "MyDrive/ath-holdout-runs/", "MyDrive/ath-dev-runs/")
+    _rewrite(cells, title, "At most two restarts.", "At most two restarts per rung.")
+    send_back = _cell_with(cells, "## What to send back")
+    _rewrite(cells, send_back, "MyDrive/ath-holdout-runs/", "MyDrive/ath-dev-runs/")
+    config = _cell_with(cells, 'RUN_ID = "holdout-9b-v6-"')
+    _rewrite(cells, config, 'PROFILE = "operational-v6"',
+             'PROFILE = "operational-v8"  # gate and preload profile\n'
+             f'LADDER = {list(ladder)!r}  # each rung is frozen and run in its own folder')
+    _rewrite(cells, config, 'RUN_ID = "holdout-9b-v6-"', 'RUN_ID = "devseen-ladder-"')
+    _rewrite(cells, config, 'MyDrive/ath-holdout-runs', 'MyDrive/ath-dev-runs')
+    # The ladder freezes each rung under REAL/<rung>, so resuming is any rung's freeze.
+    _rewrite(cells, config, 'if (REAL / "FREEZE.json").exists() else "New run.")',
+             'if any((REAL / rung / "FREEZE.json").exists() for rung in LADDER) else "New run.")')
+    install = _cell_with(cells, '"tests/test_observation_references.py", "tests/test_auth_execution.py"], cwd=REPO')
+    _rewrite(cells, install, '"tests/test_observation_references.py", "tests/test_auth_execution.py"], cwd=REPO',
+             '"tests/test_observation_references.py", "tests/test_auth_execution.py",\n'
+             '                    "tests/test_operational_v8.py", "tests/test_benign_guard_v2.py"], cwd=REPO')
+    freeze = _cell_with(cells, 'real("freeze", "--out", REAL')
+    _rewrite(cells, freeze, '''if (REAL / "FREEZE.json").exists(): real("summarise", "--out", REAL)
+else: real("freeze", "--out", REAL, "--repeats", 1, "--model", MODEL, "--profile", PROFILE)
+for path in (DEV, REAL):
+    frozen = json.loads((path / "FREEZE.json").read_text())
+    assert frozen["profile"] == profile.to_dict() and frozen["model_configuration"] == client.configuration()''',
+             '''frozen = json.loads((DEV / "FREEZE.json").read_text())
+assert frozen["profile"] == profile.to_dict() and frozen["model_configuration"] == client.configuration()
+RUNG_FREEZES = {}
+for rung in LADDER:
+    rung_dir = REAL / rung
+    if not (rung_dir / "FREEZE.json").exists():
+        rung_dir.parent.mkdir(parents=True, exist_ok=True)
+        real("freeze", "--out", rung_dir, "--repeats", 1, "--model", MODEL, "--profile", rung)
+    frozen = json.loads((rung_dir / "FREEZE.json").read_text())
+    rung_profile = profile_for(rung)
+    assert frozen["profile"] == rung_profile.to_dict(), rung
+    assert frozen["model_configuration"] == _client(MODEL, rung_profile).configuration(), rung
+    RUNG_FREEZES[rung] = frozen["freeze_sha256"]''')
+    _rewrite(cells, freeze, '''"preload_before_cases": True}''',
+             '''"preload_before_cases": True, "ladder": list(LADDER), "rung_freeze_sha256": RUNG_FREEZES}''')
+    run = _cell_with(cells, 'real("run", "--out", REAL')
+    _rewrite(cells, run, '''MAX_RESTARTS = 2
+try:
+    for attempt in range(MAX_RESTARTS + 1):
+        code = real("run", "--out", REAL, "--arm", "both", allow=(0, 3))
+        if code == 0 or attempt == MAX_RESTARTS: break
+        # The blocked row is already recorded as an attempt stub; it is retried, not skipped.
+        print(f"RAM guard blocked a row; restarting Ollama ({attempt + 1}/{MAX_RESTARTS}) and resuming.", flush=True)
+        restart_daemon()
+        preload(reason=f"restart after RAM guard block {attempt + 1}")
+finally:
+    try: real("summarise", "--out", REAL)
+    finally: export_results("real_results")
+result = json.loads((REAL / "SUMMARY.json").read_text())
+print(json.dumps({k: result.get(k) for k in ("evaluation", "conclusion", "holdout", "secondary_check", "not_evaluated",
+                                             "blocked_rows", "errored_rows", "investigable_cases",
+                                             "not_investigable_counts", "arms")}, indent=2))''',
+             '''MAX_RESTARTS = 2
+try:
+    for rung in LADDER:
+        rung_dir = REAL / rung
+        for attempt in range(MAX_RESTARTS + 1):
+            code = real("run", "--out", rung_dir, "--arm", "both", allow=(0, 3))
+            if code == 0 or attempt == MAX_RESTARTS: break
+            # The blocked row is already recorded as an attempt stub; it is retried, not skipped.
+            print(f"{rung}: RAM guard blocked a row; restarting Ollama ({attempt + 1}/{MAX_RESTARTS}).", flush=True)
+            restart_daemon()
+            preload(reason=f"{rung}: restart after RAM guard block {attempt + 1}")
+        real("summarise", "--out", rung_dir)
+        stage_done(f"rung {rung}")
+finally:
+    export_results("ladder_results")
+print("DEV-SEEN: not a result. Per-rung D1 metrics on the 12 primary Windows cases:")
+for rung in LADDER:
+    summary_path = REAL / rung / "SUMMARY.json"
+    if not summary_path.exists():
+        print(rung, "no summary"); continue
+    result = json.loads(summary_path.read_text())
+    print(rung, json.dumps({"conclusion": result.get("conclusion"),
+                            "tallies_d1": (result.get("holdout") or {}).get("tallies", {}).get("d1"),
+                            "primary_d1": (result["arms"]["d1"].get("by_role") or {}).get("primary"),
+                            "latency": result["arms"]["d1"]["metrics"].get("latency_seconds"),
+                            "tool_usage": result["arms"]["d1"]["metrics"].get("tool_usage")}, indent=1))''')
+
+
+H2_FREEZE_OLD = '''if (REAL / "FREEZE.json").exists(): real("summarise", "--out", REAL)
+else: real("freeze", "--out", REAL, "--repeats", 1, "--model", MODEL, "--profile", PROFILE)
+for path in (DEV, REAL):
+    frozen = json.loads((path / "FREEZE.json").read_text())
+    assert frozen["profile"] == profile.to_dict() and frozen["model_configuration"] == client.configuration()'''
+H2_FREEZE_NEW = '''assert case_bundle.get("protocol") == "holdout-v2", "This notebook runs holdout-v2 bundles only."
+SPEC = json.loads((CASE_BUNDLE / "SPEC.json").read_text(encoding="utf-8"))
+assert SPEC.get("final") is True, "DRAFT bundle: a draft proves the pipeline and is never frozen or run."
+if not (REAL / "FREEZE.json").exists():
+    # One multi-arm freeze. The arms, their profiles and the primary and baseline come from
+    # the sealed spec; real_cases refuses --profile for a holdout-v2 bundle.
+    real("freeze", "--out", REAL, "--repeats", 1, "--model", MODEL)
+frozen = json.loads((DEV / "FREEZE.json").read_text())
+assert frozen["profile"] == profile.to_dict() and frozen["model_configuration"] == client.configuration()
+FREEZE = json.loads((REAL / "FREEZE.json").read_text())
+assert FREEZE["version"] == "real-cases-eval-v2", "Not a multi-arm (holdout-v2) freeze."
+ARMS = [arm["name"] for arm in FREEZE["arms"]]
+for arm in FREEZE["arms"]:
+    arm_profile = profile_for(arm["profile_name"])
+    assert arm["profile_sha256"] == arm_profile.sha256() and arm["profile"] == arm_profile.to_dict(), arm["name"]
+    if arm["engine"] == "d1":
+        assert arm["model_configuration"] == _client(MODEL, arm_profile).configuration(), arm["name"]
+RULES = FREEZE["protocol"]["holdout_rules"]
+print(json.dumps({"primary": RULES["primary_arm"], "baseline": RULES["baseline_arm"],
+                  "secondary": RULES["secondary_arms"], "min_correct_gain": RULES["min_correct_gain"],
+                  "planned_counts": RULES["planned_counts"]}, indent=1))'''
+H2_RUN_OLD = '''MAX_RESTARTS = 2
+try:
+    for attempt in range(MAX_RESTARTS + 1):
+        code = real("run", "--out", REAL, "--arm", "both", allow=(0, 3))
+        if code == 0 or attempt == MAX_RESTARTS: break
+        # The blocked row is already recorded as an attempt stub; it is retried, not skipped.
+        print(f"RAM guard blocked a row; restarting Ollama ({attempt + 1}/{MAX_RESTARTS}) and resuming.", flush=True)
+        restart_daemon()
+        preload(reason=f"restart after RAM guard block {attempt + 1}")
+finally:
+    try: real("summarise", "--out", REAL)
+    finally: export_results("real_results")
+result = json.loads((REAL / "SUMMARY.json").read_text())
+print(json.dumps({k: result.get(k) for k in ("evaluation", "conclusion", "holdout", "secondary_check", "not_evaluated",
+                                             "blocked_rows", "errored_rows", "investigable_cases",
+                                             "not_investigable_counts", "arms")}, indent=2))'''
+H2_RUN_NEW = '''MAX_RESTARTS = 2
+try:
+    for arm in ARMS:
+        for attempt in range(MAX_RESTARTS + 1):
+            code = real("run", "--out", REAL, "--arm", arm, allow=(0, 3))
+            if code == 0 or attempt == MAX_RESTARTS: break
+            # The blocked row is already recorded as an attempt stub; it is retried, not skipped.
+            print(f"{arm}: RAM guard blocked a row; restarting Ollama ({attempt + 1}/{MAX_RESTARTS}) and resuming.", flush=True)
+            restart_daemon()
+            preload(reason=f"{arm}: restart after RAM guard block {attempt + 1}")
+        stage_done(f"arm {arm}")
+finally:
+    try: real("summarise", "--out", REAL)
+    finally: export_results("holdout2_results")
+result = json.loads((REAL / "SUMMARY.json").read_text())
+
+def share(p):
+    if p is None or p.get("rate") is None: return "n/a"
+    low, high = p["ci95"]
+    return f"{p['count']}/{p['of']} = {p['rate']:.2f} [95% CI {low:.2f}-{high:.2f}]"
+
+endpoint = result["primary_endpoint"]
+verdict = endpoint["verdict"]
+print("=" * 78)
+print("PRIMARY ENDPOINT:", endpoint["primary_arm"]["name"], "vs", endpoint["baseline_arm"]["name"],
+      "| result:", verdict["result"], "| scripted:", result["scripted"])
+print("CONCLUSION:", result["conclusion"])
+for criterion in verdict["criteria"]:
+    print(" ", "PASS" if criterion["passed"] else "FAIL", criterion["criterion"], "|", criterion["rule"],
+          "| observed:", criterion["observed"])
+for note in verdict["notes"]: print("  note:", note)
+paired = result["paired_comparison"]
+print("Paired (descriptive only):", paired["table"], "exact McNemar p =", round(paired["mcnemar_exact_p"], 4))
+print("=" * 78)
+print("PANEL (every arm; Wilson 95% intervals; balanced accuracy by stratified bootstrap)")
+for name, arm in result["arms"].items():
+    panel = arm["panel"]
+    balanced = panel["balanced_accuracy"]
+    ci = balanced.get("ci95")
+    print(f"{name} [{arm['role']}] {arm['engine']} {arm['profile_name']} rows={panel['rows']} "
+          f"missing={panel['missing']} incomplete={panel['incomplete']}")
+    print("   balanced accuracy:", "n/a" if balanced["value"] is None else f"{balanced['value']:.2f} [95% CI {ci[0]:.2f}-{ci[1]:.2f}]")
+    for metric in ("correct", "malicious_recall", "benign_accuracy", "abstention_rate", "unsafe_clear_rate",
+                   "false_accusation_rate", "decision_coverage"):
+        print(f"   {metric}: {share(panel[metric])}")
+    for source, source_panel in arm["by_source"].items():
+        print(f"   source {source}: correct {share(source_panel['correct'])}, malicious recall "
+              f"{share(source_panel['malicious_recall'])}, benign accuracy {share(source_panel['benign_accuracy'])}")
+print("=" * 78)
+print("COST (per arm; recorded values only; unknown_rows could not say)")
+for name, arm in result["arms"].items():
+    cost = arm["cost"]
+    print(name, json.dumps({k: {f: v[f] for f in ("total", "mean_per_case", "unknown_rows")}
+                            for k, v in cost.items() if isinstance(v, dict)}))
+    print("   latency seconds:", {f: cost["latency_seconds"].get(f) for f in ("median", "p90", "max")},
+          "| not recorded:", cost["not_recorded"])
+print("=" * 78)
+print("SECONDARY FINDINGS (reported, not tested; they never change the conclusion)")
+for finding in result["secondary_findings"] or [{"statement": "none"}]:
+    print("  -", finding["statement"], finding.get("arm_value", ""), "vs", finding.get("primary_value", ""))
+print("Source confounding:", json.dumps(result["source_confounding"], indent=1))
+print("Leak lint:", json.dumps(result["leak_lint"]))
+print("=" * 78)
+print("NOT EVALUATED (quote in every report):")
+for key, text in SPEC.get("not_evaluated", {}).items(): print(f"  - {key}: {text}")
+print("LIMITATIONS (declared before any run):")
+for text in SPEC.get("limitations", []): print("  -", text)
+print("Blocked rows:", result.get("blocked_rows"), "| errored rows:", result.get("errored_rows"),
+      "| missing rows:", len(result.get("missing_rows", [])))'''
+
+
+def _holdout_v2_variant(cells):
+    """Holdout-v2: one multi-arm freeze whose arms come from the sealed spec, every arm run
+    with the RAM-guard restart loop, and a summary that leads with the primary endpoint."""
+    title = _cell_with(cells, "# Agentic Threat Hunter")
+    _rewrite(cells, title, "# Agentic Threat Hunter — holdout-v1-windows evaluation on Colab GPU",
+             "# Agentic Threat Hunter — holdout-v2 evaluation on Colab GPU\n\n" + HOLDOUT_V2_BANNER)
+    _rewrite(cells, title, "comparing deterministic specialists with `qwen3.5:9b` under the frozen\n"
+                           "operational-v6 profile.",
+             "running every arm the sealed spec names (deterministic and `qwen3.5:9b` D1 arms,\n"
+             "each under its own frozen profile) under one freeze. A DRAFT bundle is refused.")
+    _rewrite(cells, title, "MyDrive/ath-holdout-runs/", "MyDrive/ath-holdout2-runs/")
+    _rewrite(cells, title, """**Holdout-v1-windows.** The headline verdict covers the 12 primary Windows cases
+only, under rules sealed in the freeze before any model call. The Kubernetes
+cases are a benign-only secondary check reported apart from the verdict, and
+Kubernetes malicious discrimination was not evaluated. The summary states this.""",
+             """**Holdout-v2.** The verdict is computed for the sealed primary arm against the
+sealed baseline arm only, by the five sealed criteria (criterion 5 within each
+source that holds both labels). The notebook prints the verdict, every arm's panel
+with 95% intervals, the cost table, the secondary findings, and the spec's
+not-evaluated and limitations text, which every report must quote.""")
+    _rewrite(cells, title, "At most two restarts.", "At most two restarts per arm.")
+    send_back = _cell_with(cells, "## What to send back")
+    _rewrite(cells, send_back, "MyDrive/ath-holdout-runs/", "MyDrive/ath-holdout2-runs/")
+    config = _cell_with(cells, 'RUN_ID = "holdout-9b-v6-"')
+    _rewrite(cells, config, 'PROFILE = "operational-v6"',
+             'PROFILE = "operational-v8.1"  # smoke gate and preload only; the arms come from the sealed spec')
+    _rewrite(cells, config, 'RUN_ID = "holdout-9b-v6-"', 'RUN_ID = "holdout2-9b-"')
+    _rewrite(cells, config, 'MyDrive/ath-holdout-runs', 'MyDrive/ath-holdout2-runs')
+    install = _cell_with(cells, '"tests/test_observation_references.py", "tests/test_auth_execution.py"], cwd=REPO')
+    _rewrite(cells, install, '"tests/test_observation_references.py", "tests/test_auth_execution.py"], cwd=REPO',
+             '"tests/test_observation_references.py", "tests/test_auth_execution.py",\n'
+             '                    "tests/test_operational_v8.py", "tests/test_benign_guard_v2.py",\n'
+             '                    "tests/test_holdout_v2.py"], cwd=REPO')
+    freeze = _cell_with(cells, 'real("freeze", "--out", REAL')
+    _rewrite(cells, freeze, H2_FREEZE_OLD, H2_FREEZE_NEW)
+    _rewrite(cells, freeze, '"preload_before_cases": True}',
+             '"preload_before_cases": True, "arms": ARMS, "freeze_sha256": FREEZE["freeze_sha256"]}')
+    run = _cell_with(cells, 'real("run", "--out", REAL')
+    _rewrite(cells, run, H2_RUN_OLD, H2_RUN_NEW)
+
+
 if __name__ == "__main__":
-    build()
+    import sys
+
+    if sys.argv[1:] == ["--ladder"]:
+        build(LADDER_TARGET, LADDER)
+    elif sys.argv[1:2] == ["--holdout-v2"]:
+        # An optional target path: the final notebook is built only after the VM data lands
+        # and the pre-registration is written; until then build it outside notebooks/.
+        build(Path(sys.argv[2]) if len(sys.argv) > 2 else HOLDOUT_V2_TARGET, holdout_v2=True)
+    else:
+        build()

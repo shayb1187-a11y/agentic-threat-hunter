@@ -112,8 +112,9 @@ def test_disposition_counts_are_reported(assessments) -> None:
     summary = triage_summary(assessments)
     assert summary["likely_benign"] == 2
     # ATH-011 and ATH-012 both grade CRITICAL, which the severity veto refuses to
-    # clear -- so the malicious count grew by exactly the two new rules.
-    assert summary["likely_malicious"] == 10
+    # clear -- so the malicious count grew by exactly the two new rules. v8's ATH-014
+    # adds one more HIGH finding on the intrusion's comsvcs MiniDump; nothing benign moved.
+    assert summary["likely_malicious"] == 11
     assert summary["needs_review"] == 3
 
 

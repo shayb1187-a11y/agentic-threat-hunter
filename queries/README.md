@@ -1,6 +1,6 @@
 # KQL Hunting Queries
 
-There are 20 `.kql` files, one per registered pandas detector. The rule ID in each
+There are 23 `.kql` files, one per registered pandas detector. The rule ID in each
 filename provides the mapping; it does not guarantee identical query semantics.
 See the [project README](../README.md#detections) for the current detector catalogue.
 
@@ -12,7 +12,7 @@ validated against a live Defender/Sentinel tenant as part of this review.
 
 | Rule family | Query input |
 | --- | --- |
-| `ATH-001`–`ATH-012` | Defender advanced-hunting tables; some examples use additional tables beyond ATH's canonical telemetry. |
+| `ATH-001`–`ATH-015` | Defender advanced-hunting tables; some examples use additional tables beyond ATH's canonical telemetry. |
 | `AWS-001`–`AWS-006` | Sentinel `AWSCloudTrail`; inspect each query's column assumptions. |
 | `K8S-001`–`K8S-002` | An illustrative custom `KubeAuditLogs` table; adapt it to your ingestion schema. |
 

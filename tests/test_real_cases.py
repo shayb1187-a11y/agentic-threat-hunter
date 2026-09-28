@@ -73,7 +73,13 @@ def test_build_selects_the_anchor_incident_and_resolves_follow_up_evidence(world
     assert mal["status"] == real.INVESTIGABLE and "ATH-007" in mal["rule_ids"]
     assert world["malicious"].link.event_id in mal["case_ids"]
     assert mal["useful_ids"] == [world["malicious"].link.other_event_id]
-    assert mal["useful_preflagged"] == []  # the follow-up is unflagged: a discovery case
+    # v8's ATH-014 reads the pilot's `reg save HKLM\SAM` follow-up as a credential-store
+    # access, so end-to-end detection now flags it and it correlates into the same case:
+    # in detection mode this is no longer a discovery case, and the bundle records that
+    # rather than hiding it. (The pilot itself pins the pre-v8 rule set; see
+    # auth_execution.PILOT_RULE_IDS.)
+    assert "ATH-014" in mal["rule_ids"]
+    assert mal["useful_preflagged"] == [world["malicious"].link.other_event_id]
     assert mal["link"] == world["malicious"].link.to_dict()
     assert all(r["status"] == "resolved" for r in mal["refs"].values())
     assert _entry(world, "ben-01")["status"] == real.INVESTIGABLE
@@ -656,3 +662,45 @@ def test_windows_rules_and_k8s_statement_are_sealed_before_any_row(world, tmp_pa
     # Seed type travels with the case so malicious recall can be split by it: a model that
     # only recognises the implant would show recall on "implant" seeds alone.
     assert "non-implant" in summary["arms"]["deterministic"]["by_seed_type"]
+
+
+def test_a_bundle_records_the_rules_it_was_built_with_and_prepare_reruns_exactly_those(world):
+    """A sealed incident is a function of the detector set. Recording that set in
+    BUNDLE.json, and hunting with it in prepare(), means a rule added to the registry
+    later cannot change -- or break -- a case that was already sealed."""
+    from ath.hunting import registered_rule_ids
+
+    assert world["bundle"]["rule_ids"] == registered_rule_ids()
+    cases = {c.key: c for c in real.real_cases(world["bundle_dir"])}
+    assert cases["mal-01"].hunt_rule_ids == tuple(registered_rule_ids())
+    findings, incident, _ = real.prepare(cases["mal-01"])
+    assert {f.rule_id for f in findings} <= set(registered_rule_ids())
+    assert tuple(incident.event_ids) == cases["mal-01"].case_ids
+
+
+def test_a_bundle_without_recorded_rules_is_prepared_with_the_pre_v8_rules(world, tmp_path, monkeypatch):
+    """Every bundle sealed before the field existed was built before ATH-013/014/015. On
+    this fixture v8's ATH-014 flags the malicious case's follow-up and correlates it into
+    the incident, so re-deriving such a bundle with today's registry no longer finds the
+    sealed incident; with the default it does."""
+    import dataclasses
+
+    from ath.experiments.identity import sha256_json
+    from ath.hunting import registered_rule_ids
+    from ath.hunting.base import RULE_IDS_BEFORE_V8
+
+    monkeypatch.setattr(real, "registered_rule_ids", lambda: list(RULE_IDS_BEFORE_V8))
+    legacy = tmp_path / "legacy"
+    real.build_bundle(world["spec"], legacy)
+    bundle = json.loads((legacy / "BUNDLE.json").read_text(encoding="utf-8"))
+    del bundle["rule_ids"], bundle["bundle_sha256"]
+    bundle["bundle_sha256"] = sha256_json(bundle)
+    (legacy / "BUNDLE.json").write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+
+    case = {c.key: c for c in real.real_cases(legacy)}["mal-01"]
+    assert case.hunt_rule_ids == real.BUNDLE_RULE_IDS_DEFAULT == RULE_IDS_BEFORE_V8
+    _, incident, _ = real.prepare(case)
+    assert tuple(incident.event_ids) == case.case_ids
+    unpinned = dataclasses.replace(case, hunt_rule_ids=tuple(registered_rule_ids()))
+    with pytest.raises(ValueError, match="no longer correlates identically"):
+        real.prepare(unpinned)

@@ -163,7 +163,7 @@ def test_report_serialises_to_json(report) -> None:
     import json
 
     payload = json.loads(json.dumps(report.to_dict()))
-    assert len(payload["rules"]) == 20
+    assert len(payload["rules"]) == len(registered_rule_ids())
     assert 0 <= payload["overall_precision"] <= 1
 
 

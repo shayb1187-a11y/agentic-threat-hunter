@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -357,8 +358,24 @@ class ToolBox:
             (leaf first), ``children``, and ``notes`` for anything the walk had to stop
             on.
         """
+        return self._process_tree(device, pid, depth, agent, process_guid)
+
+    def _process_tree(
+        self, device: str, pid: int | None, depth: int, agent: str, process_guid: str,
+        *, enrich: Callable[[dict[str, Any]], dict[str, Any]] | None = None, view: str = "",
+    ) -> dict[str, Any]:
+        """:meth:`process_tree`'s walk. Private, so the frozen tool surface is unchanged.
+
+        ``enrich`` (operational-v8 only, through :mod:`ath.agent.v8_tools`) returns extra
+        keys for each ancestry, child and candidate entry; they are added *before* the
+        call is recorded, so the ledger digest covers exactly what the caller receives.
+        ``view`` names that variant in the recorded arguments. Both off, the call and its
+        record are byte-identical to what :meth:`process_tree` always produced.
+        """
         procs = self.telemetry.processes
         arguments = {"device": device, "pid": pid, "process_guid": process_guid}
+        if view:
+            arguments["view"] = view
         if self.ledger:
             arguments["depth"] = depth
         result: dict[str, Any] = {
@@ -394,6 +411,8 @@ class ToolBox:
                 result["resolution"] = "ambiguous_pid"
                 result["ambiguous_pid"] = len(instances)
                 result["candidates"] = [_candidate(row) for row in instances]
+                if enrich is not None:
+                    result["candidates"] = [{**c, **enrich(c)} for c in result["candidates"]]
                 self._record(
                     "process_tree", arguments, agent,
                     f"pid {pid} on {device} was held by {len(instances)} process "
@@ -430,6 +449,9 @@ class ToolBox:
 
         # -- downward ----------------------------------------------------------------
         children = _children_of(host, start_row)
+        if enrich is not None:
+            chain = [{**c, **enrich(c)} for c in chain]
+            children = [{**c, **enrich(c)} for c in children]
 
         shown_children, truncated = self._cap(children)
         result["ancestry"] = chain

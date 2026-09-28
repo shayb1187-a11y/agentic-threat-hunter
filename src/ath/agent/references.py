@@ -21,7 +21,10 @@ REFERENCE_VERSION = "checked-observation-refs-v1"
 # Tools whose returned rows may be catalogued. The control-plane names are inert for
 # v3-v5, which never call them.
 RETRIEVAL_TOOLS = ("get_events", "process_tree", "user_auth_history", "search_processes",
-                   "actor_control_history", "resource_control_history", "identity_grants")
+                   "actor_control_history", "resource_control_history", "identity_grants",
+                   "parent_activity", "image_prevalence")
+# ``parent_activity`` and ``image_prevalence`` are operational-v8 probes, likewise inert
+# for every earlier profile.
 MAX_REFERENCES = 3  # Each relationship has two IDs: at most six citations per claim.
 MAX_CATALOG_EVENTS = 32
 MAX_CATALOG_ITEMS = 96
@@ -163,9 +166,7 @@ class _ReferenceClient(_EvidenceClient):
     def complete(self, system, prompt, max_tokens=1024, timeout_seconds=None):
         # Send the complete catalog through the operational budget wrapper.
         prompt += "\n\nCHECKED OBSERVATIONS (only these R references may be cited):\n"
-        prompt += "\n".join(self._line(ref, a) for ref, a in self.catalog.items()) or (
-            "(none) -- there are no citable observations yet; every evidence array must be empty."
-            if self.empty_note else "(none)")
+        prompt += self._catalog_text()
         self.system_hash = hashlib.sha256(self.system.encode()).hexdigest()
         self.prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
         self.prompt_chars = len(prompt)
@@ -183,8 +184,7 @@ class _ReferenceClient(_EvidenceClient):
             # One bounded repair: the unknown reference never binds; the model is told
             # exactly what was wrong and must answer again from the same catalog.
             self.rejected = {"raw": response.text, "error": str(exc)}
-            prompt += (f"\n\nYOUR PREVIOUS REPLY WAS REJECTED: {exc}. Reply again with the same "
-                       "JSON shape. Copy each R reference exactly as listed above, or leave evidence empty.")
+            prompt += self._repair_text(exc, response.parsed)
             self.prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
             self.prompt_chars = len(prompt)
             response = self.client.complete(self.system, prompt, max_tokens, timeout_seconds)
@@ -196,6 +196,20 @@ class _ReferenceClient(_EvidenceClient):
             except ValueError as again:
                 return replace(response, error=f"invalid observation references after repair: {again}")
         return replace(response, parsed=normalized)
+
+    def _repair_text(self, exc, payload):
+        """The one repair request appended after a rejected reply. A hook so
+        operational-v8.1 can name the invalid and valid references; for v5-v8 it is
+        exactly the text it always was."""
+        return (f"\n\nYOUR PREVIOUS REPLY WAS REJECTED: {exc}. Reply again with the same "
+                "JSON shape. Copy each R reference exactly as listed above, or leave evidence empty.")
+
+    def _catalog_text(self):
+        """The catalog block. A hook so operational-v8 can describe each event once; for
+        v3-v7 it is exactly the per-line rendering it always was."""
+        return "\n".join(self._line(ref, a) for ref, a in self.catalog.items()) or (
+            "(none) -- there are no citable observations yet; every evidence array must be empty."
+            if self.empty_note else "(none)")
 
     def _line(self, ref, assertion):
         line = f"{ref}: {assertion.render()}"
@@ -221,17 +235,29 @@ class ReferenceInvestigator(EvidenceInvestigator):
     def _label(self, catalog):
         return catalog
 
+    def _catalog_events(self, allowed, state, log):
+        """The retrieved, shown ids the catalog is built from. A hook so operational-v8
+        can choose which ids fill a bounded catalog; v3-v7 pass every one, and
+        :func:`observation_catalog` keeps its own bound exactly as before."""
+        return allowed
+
+    def _context(self, ids):
+        """Catalog descriptions of ``ids``. A hook for operational-v8's derived fields;
+        v4-v7 render exactly the recorded fields they always did."""
+        return (event_context(self.verifier._telemetry, ids) if self.context_fields is None
+                else event_context(self.verifier._telemetry, ids, self.context_fields))
+
     def _ask(self, state, log, menu, *args, **kwargs):
         retrieved = set()
         for call in state.tool_calls:
             if not call.refused and call.tool in RETRIEVAL_TOOLS:
                 retrieved.update(call.shown_event_ids if call.truncated else call.event_ids)
-        allowed = retrieved & set(log.shown_ids)
+        available = retrieved & set(log.shown_ids)
+        allowed = self._catalog_events(available, state, log)
         self.llm.catalog = self._label(observation_catalog(self.verifier._telemetry, allowed, self.control_catalog))
         if self.describe_events:
             ids = {e for a in self.llm.catalog.values() for e in a.event_ids}
-            self.llm.context = (event_context(self.verifier._telemetry, ids) if self.context_fields is None
-                                else event_context(self.verifier._telemetry, ids, self.context_fields))
+            self.llm.context = self._context(ids)
         # The last round is a conclusion round; do not invite an impossible extra probe.
         round_index = kwargs.get("round_index", args[0] if args else 0)
         effective_menu = [] if round_index >= self.config.max_probes else menu
@@ -243,7 +269,7 @@ class ReferenceInvestigator(EvidenceInvestigator):
             "menu": [p.ref + ":" + p.tool for p in effective_menu],
             "evidence_version": self.evidence_version,
             "catalog": {ref: a.to_dict() for ref, a in self.llm.catalog.items()},
-            "catalog_events_available": len(allowed),
+            "catalog_events_available": len(available),
             "catalog_event_limit": MAX_CATALOG_EVENTS,
         })
         if self.repair:

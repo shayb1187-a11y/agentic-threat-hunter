@@ -107,6 +107,7 @@ from ath.evaluation.ablation.environment import (  # noqa: E402
 from ath.evaluation.incidents import Incident, score_labels  # noqa: E402
 from ath.evaluation.suite import standard_suite  # noqa: E402
 from ath.hunting import HuntConfig, run_hunt  # noqa: E402
+from ath.hunting.base import RULE_IDS_BEFORE_V8  # noqa: E402
 from ath.hunting.finding import Finding  # noqa: E402
 from ath.schema import (  # noqa: E402
     EVENT_CONTROL,
@@ -434,7 +435,11 @@ def _pipeline(
     benign discrimination against, and re-deriving them beside the row would be a second
     copy of the triage layer for the scoring path to drift from.
     """
-    hunt = run_hunt(telemetry, config=HuntConfig())
+    # Pinned to RULE_IDS_BEFORE_V8, the registry M19 was frozen against: v8 added
+    # ATH-013/014/015, and an unpinned hunt would let them change the findings -- and so
+    # the cases -- of a manifest rebuilt later, and of every script reusing this pipeline
+    # (M19b, the local DEDALE injection).
+    hunt = run_hunt(telemetry, config=HuntConfig(), rule_ids=list(RULE_IDS_BEFORE_V8))
     environment = build_environment_model(telemetry)
     assessments = assess_findings(hunt.findings, environment)
     cases = correlate(

@@ -86,6 +86,25 @@ obtained. It adds a required ``holdout_role`` per case. The verdict is computed 
 applies on Windows only. The ``secondary`` cases are benign only and are reported
 separately (:func:`secondary_check`). The freeze seals :data:`K8S_NOT_EVALUATED`,
 stating that Kubernetes malicious discrimination was not evaluated.
+
+``"protocol": "holdout-v2"`` (:mod:`ath.evaluation.holdout_v2`) runs an ablation ladder
+of named arms on the same cases under one freeze (version ``real-cases-eval-v2``). The
+spec's ``holdout_v2`` block names the arms, exactly one primary and one baseline, the
+gain threshold, the planned counts per label and source, the source-confounding cap and
+any replacements. Cases also carry ``source_id`` and optionally ``capture``. The verdict
+is computed for the sealed primary against the sealed baseline only. Every other arm is
+a secondary diagnostic. Old freezes keep their shape and summarise as before.
+
+Rewriting at build
+------------------
+``"alias_identities": true`` replaces host and user names with per-source aliases.
+``"normalise_label_words": true`` then rewrites the declared label words
+(:data:`ath.evaluation.leak_lint.NORMALISED_LABEL_WORDS`: ``victim``, ``payload``,
+``malicious``...) to stable neutral tokens in the model-visible free-text columns of every
+case and baseline. Both run after refs are resolved on the native slice, and neither
+touches ``source_ref`` or ``event_id``. The word list, its sha256, per-case counts and the
+residue are sealed in ``BUNDLE.json`` and repeated per case in ``CASE.json``. Bundles
+without a flag are byte-identical to bundles built before it existed.
 """
 
 from __future__ import annotations
@@ -96,7 +115,9 @@ import json
 import platform
 import re
 import sys
-from dataclasses import dataclass
+import tempfile
+from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
@@ -105,14 +126,38 @@ from ath.agent.evidence import AssertionKind, EvidenceAssertion, EvidenceVerifie
 from ath.agent.operational import StableContextProfile
 from ath.correlation import correlate
 from ath.correlation.chain import InvestigationCase
+from ath.environment import baseline as estate
 from ath.environment import build_environment_model
 from ath.environment.channels import channels_of_row
 from ath.evaluation import auth_execution as pilot
+from ath.evaluation import holdout_v2 as ladder
 from ath.evaluation.ablation.local import refuse_frozen_path
 from ath.evaluation.ablation.manifest import telemetry_digest
 from ath.evaluation.external_labels import PROVENANCES, RESOLVED, resolve_refs
+from ath.evaluation.leak_lint import (
+    LABEL_WORD_RULE,
+    LABEL_WORDS,
+    LABEL_WORDS_NOT_NORMALISED,
+    NORMALISED_COLUMNS,
+    NORMALISED_LABEL_WORDS,
+    NOT_MODEL_VISIBLE,
+    alias_identities,
+    alias_residue,
+    aliaser,
+    identity_tokens,
+    label_word_counts_in_text,
+    label_word_residue,
+    label_word_rewriter,
+    label_word_token,
+    label_words_sha256,
+    normalise_label_words,
+    residue_in_text,
+    seeded_identity_mapping,
+    source_identifying_tokens,
+)
 from ath.experiments.identity import sha256_json
-from ath.hunting import run_hunt
+from ath.hunting import registered_rule_ids, run_hunt
+from ath.hunting.base import RULE_IDS_BEFORE_V8
 from ath.hunting.finding import Evidence, Finding, Severity
 from ath.schema import EVENT_CONTROL, EVENT_LOGON, EVENT_NETWORK, EVENT_PROCESS
 from ath.telemetry.loader import Telemetry, load_telemetry
@@ -122,7 +167,7 @@ SPEC_VERSION = "real-cases-v1"
 BUNDLE_VERSION = "real-case-bundle-v1"
 VERSION = "real-cases-eval-v1"
 SPLIT = "real"
-SOURCE_KINDS = ("winlogbeat", "elastic-winevent", "cloudtrail", "k8s", "defender", "canonical")
+SOURCE_KINDS = ("winlogbeat", "elastic-winevent", "winevent-flat", "cloudtrail", "k8s", "defender", "canonical")
 DECISIONS = ("malicious", "benign", "abstain")
 LINK_KINDS = {"parent_child": AssertionKind.PARENT_CHILD,
               "same_process": AssertionKind.SAME_PROCESS,
@@ -139,7 +184,8 @@ SEED_REASON = ("An analyst selected these events for review. The selection says 
 SEED_POLICY = "single-initial-record"
 HOLDOUT = "holdout-v1"
 HOLDOUT_WINDOWS = "holdout-v1-windows"
-PROTOCOLS = (HOLDOUT, HOLDOUT_WINDOWS)
+HOLDOUT_V2 = ladder.HOLDOUT_V2
+PROTOCOLS = (HOLDOUT, HOLDOUT_WINDOWS, HOLDOUT_V2)
 PLATFORMS = ("windows", "k8s")
 PROVENANCE_CLASSES = ("real", "injected")
 HOLDOUT_FIELDS = ("platform", "provenance_class", "quadrant")
@@ -245,6 +291,8 @@ def load_spec(path: Path) -> dict:
     if spec.get("protocol") is not None and spec["protocol"] not in PROTOCOLS:
         raise ValueError(f"protocol must be one of {PROTOCOLS} when given")
     holdout = spec.get("protocol")
+    if spec.get(ladder.DESIGN_KEY) is not None and holdout != HOLDOUT_V2:
+        raise ValueError(f"a {ladder.DESIGN_KEY!r} block needs \"protocol\": \"{HOLDOUT_V2}\"")
     cases = spec.get("cases")
     if not isinstance(cases, list) or not cases:
         raise ValueError("spec needs a non-empty cases list")
@@ -287,7 +335,66 @@ def load_spec(path: Path) -> dict:
                 raise ValueError(f"{where}: window needs ISO start <= end with a timezone")
     if holdout == HOLDOUT_WINDOWS:
         _validate_windows_design(cases)
+    if holdout == HOLDOUT_V2:
+        ladder.validate_design(spec)
+    baseline_specs(spec)
+    if not isinstance(spec.get("alias_identities", False), bool):
+        raise ValueError("alias_identities must be true or false")
+    if not isinstance(spec.get("normalise_label_words", False), bool):
+        raise ValueError("normalise_label_words must be true or false")
     return spec
+
+
+def _baseline_entry(value, default_kind, where):
+    """One baseline declaration as ``{"kind", "paths", "cluster"}``.
+
+    Accepts ``{"kind"?, "paths" | "path", "cluster"?}``, a list of paths, or one path;
+    ``kind`` defaults to the case's own source kind when declared on a case.
+    """
+    if isinstance(value, str):
+        value = {"paths": [value]}
+    elif isinstance(value, list):
+        value = {"paths": value}
+    if not isinstance(value, dict) or set(value) - {"kind", "paths", "path", "cluster"}:
+        raise ValueError(f"{where}: a baseline is {{kind, paths, cluster}}, a list of paths, or one path")
+    paths = value.get("paths", [value["path"]] if "path" in value else [])
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise ValueError(f"{where}: a baseline needs at least one path to the whole capture")
+    kind = value.get("kind", default_kind)
+    if kind not in SOURCE_KINDS:
+        raise ValueError(f"{where}: baseline kind must be one of {SOURCE_KINDS}")
+    return {"kind": kind, "paths": list(paths), "cluster": value.get("cluster", "default")}
+
+
+def baseline_specs(spec) -> dict:
+    """``source_id -> baseline declaration`` from the spec's ``baselines`` map and every
+    case's ``baseline_source``. One source has one baseline: declarations that disagree,
+    a case baseline without a ``source_id``, and a map entry no case uses are refused."""
+    declared = {}
+    mapped = spec.get("baselines")
+    if mapped is not None:
+        if not isinstance(mapped, dict) or not mapped:
+            raise ValueError("baselines must map source_id to a baseline declaration")
+        for source_id, value in mapped.items():
+            ladder.validate_source_metadata({"source_id": source_id}, f"baselines[{source_id!r}]")
+            declared[source_id] = _baseline_entry(value, None, f"baselines[{source_id!r}]")
+    sources = set()
+    for case in spec["cases"]:
+        sources.add(case.get("source_id"))
+        if case.get("baseline_source") is None:
+            continue
+        where = f"case {case.get('key')!r}"
+        source_id = case.get("source_id")
+        if source_id is None:
+            raise ValueError(f"{where}: baseline_source is keyed by source_id; the case needs one")
+        entry = _baseline_entry(case["baseline_source"], case["source"]["kind"], where)
+        if declared.setdefault(source_id, entry) != entry:
+            raise ValueError(f"{where}: source {source_id!r} already has a different baseline; "
+                             "one source has one baseline")
+    unused = sorted(set(declared) - sources)
+    if unused:
+        raise ValueError(f"baselines declared for sources no case has: {unused}")
+    return declared
 
 
 def _validate_holdout_role(case, where, holdout):
@@ -322,6 +429,7 @@ def _validate_case_metadata(case, where, holdout):
         raise ValueError(f"{where}: provenance_class must be one of {PROVENANCE_CLASSES}")
     if case.get("quadrant") is not None and not (isinstance(case["quadrant"], str) and case["quadrant"].strip()):
         raise ValueError(f"{where}: quadrant must be a non-empty string")
+    ladder.validate_source_metadata(case, where)
     if not holdout:
         return
     missing = [name for name in HOLDOUT_FIELDS if case.get(name) is None]
@@ -351,6 +459,8 @@ def load_source(kind: str, path: Path, cluster: str = "default") -> tuple[Teleme
         from ath.telemetry.winlogbeat_source import WinlogbeatSource as source_class
     elif kind == "elastic-winevent":
         from ath.telemetry.elastic_winevent_source import ElasticWinEventSource as source_class
+    elif kind == "winevent-flat":
+        from ath.telemetry.flat_winevent_source import FlatWinEventSource as source_class
     elif kind == "cloudtrail":
         from ath.telemetry.cloudtrail_source import CloudTrailSource as source_class
     elif kind == "defender":
@@ -369,9 +479,12 @@ def _telemetry(tables) -> Telemetry:
 
 
 def _ingestion(kind, result) -> dict:
-    return {"kind": kind, "rows_read": int(result.rows_read),
-            "rows_kept": int(sum(len(t) for t in result.tables.values())),
-            "unmapped": {k: int(v) for k, v in sorted(result.unmapped.items())}}
+    ingestion = {"kind": kind, "rows_read": int(result.rows_read),
+                 "rows_kept": int(sum(len(t) for t in result.tables.values())),
+                 "unmapped": {k: int(v) for k, v in sorted(result.unmapped.items())}}
+    if result.timestamp_fields:  # absent otherwise, so bundles of older kinds rebuild identically
+        ingestion["timestamp_fields"] = {k: int(v) for k, v in sorted(result.timestamp_fields.items())}
+    return ingestion
 
 
 def slice_telemetry(telemetry: Telemetry, window=None, devices=None) -> Telemetry:
@@ -405,9 +518,11 @@ def _one(resolved, ref):
     return item.event_id if item.status == RESOLVED else ""
 
 
-def select_incident(telemetry: Telemetry, anchor_ids):
-    """The single correlated incident containing an anchor, and the detection status."""
-    hunt = run_hunt(telemetry)
+def select_incident(telemetry: Telemetry, anchor_ids, rule_ids=None):
+    """The single correlated incident containing an anchor, and the detection status.
+
+    ``rule_ids`` pins the detectors (``None`` runs every registered rule)."""
+    hunt = run_hunt(telemetry, rule_ids=list(rule_ids) if rule_ids is not None else None)
     cases = correlate(hunt.findings, telemetry)
     if not anchor_ids:
         return UNRESOLVED_LABELS, None, hunt, cases
@@ -417,6 +532,57 @@ def select_incident(telemetry: Telemetry, anchor_ids):
     if len(matches) > 1:
         return AMBIGUOUS, None, hunt, cases
     return INVESTIGABLE, matches[0], hunt, cases
+
+
+def _text(value) -> str:
+    return "" if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value)
+
+
+def seed_process_metadata(telemetry: Telemetry, row: dict) -> dict:
+    """What the seed row itself says about its process, under the keys triage reads.
+
+    Before v8 an analyst seed carried ``{"seed": "analyst"}`` and nothing else, so every
+    triage gate that reads ``finding.metadata`` -- ``parent_process`` for the Office and
+    management-tool gates, ``process_name`` for the identity-conflict veto -- was inert on
+    every analyst-seeded case: the deterministic arm could only ever abstain on them, and
+    not because it had looked.
+
+    Copied from the record, never inferred: the image name, its parent's name, the image
+    path and its :func:`~ath.hunting.path_class.classify_path` class, the self-declared
+    ``signer``/``company`` (through :func:`~ath.hunting.company.normalise_company`, so a
+    placeholder such as ``-`` is recorded as no company). The parent's own path is added when the slice holds the
+    parent's process-create record (instance identity first, then name + PID), so the
+    rare-image veto can judge "a seed whose parent is a rare user-writable image". No
+    label, note or expected decision is read -- the seed stays as neutral as the record.
+
+    Only process-create seeds are enriched; a network, logon or control seed describes
+    no image, and inventing one would be worse than leaving the gates inert.
+    """
+    from ath.hunting.company import normalise_company
+    from ath.hunting.path_class import classify_path
+    from ath.hunting.rules.image_rules import parent_record
+
+    if row.get("event_type") != EVENT_PROCESS:
+        return {}
+    file_path = _text(row.get("file_path"))
+    signer = normalise_company(row.get("signer"))
+    metadata = {
+        "process_name": _text(row.get("process_name")),
+        "parent_process": _text(row.get("parent_process_name")),
+        "file_path": file_path,
+        "path_class": classify_path(file_path),
+        "signer": signer,
+        "company": signer,
+    }
+    parent = parent_record(telemetry.processes, pd.Series(row))
+    if parent is not None:
+        parent_path = _text(parent.get("file_path"))
+        metadata.update({
+            "parent_file_path": parent_path,
+            "parent_path_class": classify_path(parent_path),
+            "parent_event_id": _text(parent.get("event_id")),
+        })
+    return metadata
 
 
 def analyst_incident(telemetry: Telemetry, anchor_ids) -> InvestigationCase:
@@ -442,12 +608,20 @@ def analyst_incident(telemetry: Telemetry, anchor_ids) -> InvestigationCase:
     seed = Finding(rule_id=SEED_RULE_ID, title=SEED_TITLE, severity=Severity.MEDIUM,
                    device=str(first["device"]), user=str(first.get("user") or ""),
                    evidence=evidence, reason=SEED_REASON, channels=channels,
-                   metadata={"seed": ANALYST, **({"target_devices": others} if others else {})})
+                   metadata={"seed": ANALYST, **seed_process_metadata(telemetry, first),
+                             **({"target_devices": others} if others else {})})
     return InvestigationCase(case_id=SEED_CASE_ID, findings=(seed,))
 
 
 def build_bundle(spec_path: Path, out_dir: Path) -> dict:
-    """Build a sealed case bundle. Refuses to write into an existing directory."""
+    """Build a sealed case bundle. Refuses to write into an existing directory.
+
+    Two passes. The first loads every case's source, cuts and writes its slice and
+    resolves its native refs; the second derives incidents and writes ``CASE.json``.
+    Between them, estate baselines are built from each source's whole capture (spec
+    ``baselines`` / case ``baseline_source``), because a baseline is per source, not
+    per case.
+    """
     spec_path = Path(spec_path)
     spec = load_spec(spec_path)
     seed_mode = spec.get("seed_mode", DETECTION)
@@ -457,20 +631,55 @@ def build_bundle(spec_path: Path, out_dir: Path) -> dict:
     (out_dir / "SPEC.json").write_bytes(spec_bytes)
     loaded = {}
     entries = []
-    for spec_case in spec["cases"]:
-        key = spec_case["key"]
-        source = spec_case["source"]
-        path = (spec_path.parent / source["path"]).resolve()
-        cache_key = (source["kind"], str(path), source.get("cluster", "default"))
+    design = spec.get(ladder.DESIGN_KEY) if spec.get("protocol") == HOLDOUT_V2 else None
+    replaced = ladder.replaced_keys(design) if design else {}
+    lint_inputs = []
+    # The detector set this bundle is built with, recorded so prepare() re-derives every
+    # incident with the same rules even after the registry grows (see BUNDLE_RULE_IDS_DEFAULT).
+    rule_ids = registered_rule_ids()
+
+    def load(kind, relative, cluster):
+        path = (spec_path.parent / relative).resolve()
+        cache_key = (kind, str(path), cluster)
         if cache_key not in loaded:
-            loaded[cache_key] = load_source(source["kind"], path, source.get("cluster", "default"))
-        full, ingestion = loaded[cache_key]
-        cut = slice_telemetry(full, spec_case.get("window"), spec_case.get("devices"))
-        telemetry = _write_slice(cut, out_dir / "cases" / key)
-        refs = list(spec_case["anchor_refs"]) + list(spec_case.get("useful_refs", []))
-        if spec_case.get("link"):
-            refs += list(spec_case["link"]["refs"])
-        resolved = resolve_refs(refs, telemetry)
+            loaded[cache_key] = load_source(kind, path, cluster)
+        return loaded[cache_key]
+
+    alias = spec.get("alias_identities", False)
+    normalise = spec.get("normalise_label_words", False)
+    aliasing = normalising = None
+    # With aliasing or normalisation on, native slices exist only here, long enough to
+    # resolve refs against them; the bundle only ever holds the rewritten slice.
+    with tempfile.TemporaryDirectory(prefix="ath-native-") as scratch:
+        sliced = []
+        for spec_case in spec["cases"]:
+            key = spec_case["key"]
+            source = spec_case["source"]
+            full, ingestion = load(source["kind"], source["path"], source.get("cluster", "default"))
+            cut = slice_telemetry(full, spec_case.get("window"), spec_case.get("devices"))
+            if not cut.event_count:
+                # An empty slice has nothing to investigate and nothing to resolve labels
+                # against; built, it would pass as a case whose evidence was never loaded.
+                raise ValueError(
+                    f"case {key!r}: the slice holds 0 rows (the source kept {ingestion['rows_kept']}); "
+                    "check the case's window and devices against the source, and its source kind")
+            telemetry = _write_slice(cut, (Path(scratch) if alias or normalise else out_dir / "cases") / key)
+            refs = list(spec_case["anchor_refs"]) + list(spec_case.get("useful_refs", []))
+            if spec_case.get("link"):
+                refs += list(spec_case["link"]["refs"])
+            sliced.append((spec_case, ingestion, telemetry, resolve_refs(refs, telemetry)))
+
+        baselines = {source_id: _build_baseline(source_id, declared, load)
+                     for source_id, declared in sorted(baseline_specs(spec).items())}
+        if alias:
+            aliased_root = Path(scratch) / "aliased" if normalise else out_dir / "cases"
+            sliced, baselines, aliasing = _alias_bundle(spec, sliced, baselines, out_dir, aliased_root)
+        if normalise:
+            sliced, baselines, normalising = _normalise_bundle(sliced, baselines, out_dir)
+    sealed_baselines = _write_baselines(baselines, out_dir)
+
+    for spec_case, ingestion, telemetry, resolved in sliced:
+        key = spec_case["key"]
         anchor_ids = sorted({_one(resolved, r) for r in spec_case["anchor_refs"]} - {""})
         useful_ids = sorted({_one(resolved, r) for r in spec_case.get("useful_refs", [])} - {""})
         link = None
@@ -478,7 +687,7 @@ def build_bundle(spec_path: Path, out_dir: Path) -> dict:
             left, right = (_one(resolved, r) for r in spec_case["link"]["refs"])
             if left and right:
                 link = EvidenceAssertion(LINK_KINDS[spec_case["link"]["kind"]], left, right).to_dict()
-        detection_status, incident, hunt, cases = select_incident(telemetry, anchor_ids)
+        detection_status, incident, hunt, cases = select_incident(telemetry, anchor_ids, rule_ids)
         status = detection_status
         if seed_mode == ANALYST and set(anchor_ids) & set(useful_ids):
             raise ValueError(f"case {key!r}: the seed record resolves to follow-up evidence too")
@@ -500,20 +709,234 @@ def build_bundle(spec_path: Path, out_dir: Path) -> dict:
             "useful_preflagged": sorted(set(useful_ids) & set(incident.event_ids)) if incident else [],
             **pilot.case_metadata(spec_case),
         }
+        if sealed_baselines:  # absent otherwise, so bundles without baselines rebuild identically
+            entry["prevalence_basis"] = _prevalence_basis(spec_case.get("source_id"), sealed_baselines)
+        if normalising is not None:  # absent otherwise, so bundles without the flag rebuild identically
+            entry["label_word_normalisation"] = _case_normalisation(normalising, key)
+        if key in replaced:  # holdout-v2 only: kept and listed, never scored
+            entry.update(replaced_by=replaced[key]["by"], replacement_reason=replaced[key]["reason"])
+        elif design:
+            lint_inputs.append((key, spec_case["source_id"], telemetry))
         (out_dir / "cases" / key / "CASE.json").write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
         entries.append(entry)
         print(json.dumps({"key": key, "status": status, "events": entry["events"],
                           "anchors_resolved": f"{len(anchor_ids)}/{len(spec_case['anchor_refs'])}"}), flush=True)
     bundle = {"version": BUNDLE_VERSION, "name": spec.get("name", spec_path.stem), "seed_mode": seed_mode,
               "seed_policy": SEED_POLICY if seed_mode == ANALYST else None,
-              "spec_sha256": hashlib.sha256(spec_bytes).hexdigest(), "cases": entries}
+              "spec_sha256": hashlib.sha256(spec_bytes).hexdigest(), "rule_ids": list(rule_ids),
+              "cases": entries}
     if spec.get("protocol") is not None:  # absent otherwise, so older specs rebuild identically
         bundle["protocol"] = spec["protocol"]
+    if sealed_baselines:
+        bundle["baselines"] = sealed_baselines
+    if aliasing is not None:
+        bundle["identity_aliasing"] = aliasing
+    if normalising is not None:
+        bundle["label_word_normalisation"] = normalising
+    if design:
+        bundle[ladder.DESIGN_KEY] = _ladder_build_checks(design, entries, lint_inputs)
     bundle["bundle_sha256"] = sha256_json(bundle)
     with (out_dir / "BUNDLE.json").open("x", encoding="utf-8") as handle:
         json.dump(bundle, handle, indent=2)
         handle.write("\n")
     return bundle
+
+
+BASELINE_DIR = "baselines"
+ALIASES_FILE = "ALIASES.json"
+ALIAS_VERSION = "identity-aliases-v1"
+ALL_SOURCES = "_all"
+"""The alias group of cases without a ``source_id``."""
+
+
+def _alias_bundle(spec, sliced, baselines, out_dir, slice_root=None):
+    """Alias host and user names in every slice and baseline, after refs were resolved.
+
+    One mapping per source (``source_id``; cases without one share a group), so every
+    source numbers its aliases from the same pool and a ``HOST-03`` does not by itself
+    mark a dataset. Numbers are shuffled with a seed of the spec name and the group, so
+    the mapping is reproducible without carrying alphabetical order. ``source_ref`` and
+    the other columns in :data:`ath.evaluation.leak_lint.NOT_MODEL_VISIBLE` are left
+    alone: refs were resolved on the native slice and their event ids carry over.
+
+    Returns the aliased slices (written under ``slice_root``, the bundle's ``cases``
+    folder unless label words are normalised next, and reloaded), the aliased
+    baselines, and the record sealed in ``BUNDLE.json``: the alias file's hash, alias
+    counts, every original spelling that survived (per case and baseline), and the leak
+    lint before and after.
+    """
+    groups = defaultdict(list)
+    for item in sliced:
+        groups[item[0].get("source_id") or ALL_SOURCES].append(item[2])
+    mappings = {}
+    for group, telemetries in sorted(groups.items()):
+        extra = baselines[group]["hosts"] if group in baselines else ()
+        mapping = seeded_identity_mapping(telemetries, extra_hosts=extra, seed=f"{spec.get('name', '')}|{group}")
+        natives = {lowered for t in telemetries for (_, lowered) in identity_tokens(t)} | {str(h).lower() for h in extra}
+        clashes = sorted(a for a in mapping.values() if a.lower() in natives)
+        if clashes:
+            raise ValueError(f"alias_identities: source {group!r} already uses the alias spelling(s) {clashes}; "
+                             "aliasing would make two identities one")
+        mappings[group] = mapping
+
+    lint = _source_lint
+    before = lint(sliced)
+    slice_root = out_dir / "cases" if slice_root is None else Path(slice_root)
+    aliased, residue = [], {}
+    for spec_case, ingestion, native, resolved in sliced:
+        mapping = mappings[spec_case.get("source_id") or ALL_SOURCES]
+        telemetry = _write_slice(alias_identities(native, mapping), slice_root / spec_case["key"])
+        leftover = alias_residue(telemetry, mapping)
+        if leftover:
+            residue[spec_case["key"]] = leftover
+        aliased.append((spec_case, ingestion, telemetry, resolved))
+    aliased_baselines = {}
+    for source_id, baseline in baselines.items():
+        mapping = mappings[source_id]
+        moved = estate.alias_baseline(baseline, aliaser(mapping))
+        leftover = residue_in_text([*moved["hosts"], *moved["image_paths"],
+                                    *(e["path"] for e in moved["image_paths"].values()),
+                                    *moved["path_prevalence"]["hosts_by_path"]], mapping)
+        if leftover:
+            residue[f"baseline:{source_id}"] = [{"name": n, "occurrences": c} for n, c in leftover.items()]
+        aliased_baselines[source_id] = moved
+    document = {"version": ALIAS_VERSION, "seed": "spec name | source group",
+                "groups": {g: dict(sorted(m.items(), key=lambda kv: kv[1])) for g, m in sorted(mappings.items())}}
+    data = (json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    with (out_dir / ALIASES_FILE).open("xb") as handle:
+        handle.write(data)
+    record = {"applied": True, "scope": "host and user names, one mapping per source_id",
+              "file": ALIASES_FILE, "sha256": hashlib.sha256(data).hexdigest(),
+              "aliases": {g: len(m) for g, m in sorted(mappings.items())},
+              "not_aliased_columns": list(NOT_MODEL_VISIBLE),
+              "residue": residue, "leak_lint_before": before, "leak_lint_after": lint(aliased)}
+    return aliased, aliased_baselines, record
+
+
+def _source_lint(items):
+    """The identity-token lint (:func:`source_identifying_tokens`) over built slices, as counts."""
+    report = source_identifying_tokens([(c["key"], c.get("source_id") or ALL_SOURCES, t) for c, _, t, _ in items])
+    return {"applicable": report["applicable"], "tokens_seen": report["tokens_seen"],
+            "identifying_tokens": len(report["identifying_tokens"]), "by_kind": report["by_kind"]}
+
+
+LABEL_WORDS_VERSION = "label-words-v1"
+
+
+def _normalise_bundle(sliced, baselines, out_dir):
+    """Rewrite label words in every slice and baseline, after refs and aliasing.
+
+    Generic and declared: one word list
+    (:data:`~ath.evaluation.leak_lint.NORMALISED_LABEL_WORDS`) and one rule for every case
+    of every source, no per-case edit. Only the model-visible free-text columns change;
+    ``source_ref``, ``event_id`` and instance identities do not, so the event ids the refs
+    resolved to carry over unchanged. Baselines are rewritten with the same tokens, so a
+    slice path that carried a word still finds its baseline entry.
+
+    Returns the rewritten slices (written to the bundle and reloaded), the rewritten
+    baselines, and the record sealed in ``BUNDLE.json``: the word list and its sha256,
+    per-case and per-baseline replacement counts, and the lints re-run afterwards (label
+    words in every column; identity tokens per source).
+    """
+    words = NORMALISED_LABEL_WORDS
+    normalised, counts, residue = [], {}, {}
+    for spec_case, ingestion, telemetry, resolved in sliced:
+        key = spec_case["key"]
+        rewritten, case_counts = normalise_label_words(telemetry, words)
+        rewritten = _write_slice(rewritten, out_dir / "cases" / key)
+        counts[key] = case_counts
+        residue[key] = label_word_residue(rewritten)
+        normalised.append((spec_case, ingestion, rewritten, resolved))
+    rewrite = label_word_rewriter(words)
+    moved_baselines, baseline_counts, baseline_residue = {}, {}, {}
+    for source_id, baseline in baselines.items():
+        # Counted once per string a reader sees: each host name and each image path.
+        baseline_counts[source_id] = label_word_counts_in_text(
+            [*baseline["hosts"], *(e["path"] for e in baseline["image_paths"].values())], words)
+        moved = estate.alias_baseline(baseline, rewrite)
+        baseline_residue[source_id] = label_word_counts_in_text(
+            [*moved["hosts"], *moved["image_paths"], *(e["path"] for e in moved["image_paths"].values()),
+             *moved["path_prevalence"]["hosts_by_path"]])
+        moved_baselines[source_id] = moved
+    totals = defaultdict(int)
+    for case_counts in counts.values():
+        for word, n in case_counts.items():
+            totals[word] += n
+    record = {"applied": True, "version": LABEL_WORDS_VERSION, "rule": LABEL_WORD_RULE,
+              "words": list(words), "words_sha256": label_words_sha256(words),
+              "tokens": {w: label_word_token(w) for w in words},
+              "lint_words": list(LABEL_WORDS), "not_normalised": dict(LABEL_WORDS_NOT_NORMALISED),
+              "columns": {table: list(columns) for table, columns in NORMALISED_COLUMNS.items()},
+              "counts": counts, "totals": dict(sorted(totals.items())),
+              "baseline_counts": baseline_counts,
+              "residue": residue, "baseline_residue": baseline_residue,
+              "residue_note": ("Every lint word (LABEL_WORDS, the not-normalised ones included) still present "
+                               "after normalisation, in any text column of a slice (source_ref and GUIDs "
+                               "included) or any baseline string."),
+              "leak_lint_before": _source_lint(sliced), "leak_lint_after": _source_lint(normalised)}
+    return normalised, moved_baselines, record
+
+
+def _case_normalisation(record, key):
+    """What ``CASE.json`` carries of the bundle's normalisation record for one case."""
+    return {"version": record["version"], "words_sha256": record["words_sha256"],
+            "counts": record["counts"][key], "residue": record["residue"][key]}
+
+
+def _build_baseline(source_id, declared, load):
+    """One source's estate baseline from every path of its whole capture."""
+    frames, inputs = [], []
+    for relative in declared["paths"]:
+        full, ingestion = load(declared["kind"], relative, declared["cluster"])
+        frames.append(full.processes)
+        inputs.append({"kind": declared["kind"], "rows_kept": ingestion["rows_kept"],
+                       "process_rows": int(len(full.processes))})
+    processes = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    if processes.empty:
+        raise ValueError(f"baseline for source {source_id!r}: the capture holds no process rows, "
+                         "so it cannot measure path prevalence")
+    return estate.build_baseline(processes, source_id=source_id, inputs=inputs)
+
+
+def _write_baselines(baselines, out_dir):
+    """Write each baseline once and return what ``BUNDLE.json`` seals about it."""
+    sealed = {}
+    for source_id, baseline in baselines.items():
+        relative = f"{BASELINE_DIR}/{source_id}.json"
+        data = estate.baseline_bytes(baseline)
+        (out_dir / BASELINE_DIR).mkdir(exist_ok=True)
+        with (out_dir / relative).open("xb") as handle:
+            handle.write(data)
+        sealed[source_id] = {"file": relative, "sha256": hashlib.sha256(data).hexdigest(),
+                             "process_hosts": baseline["process_hosts"],
+                             "image_paths": len(baseline["image_paths"])}
+    return sealed
+
+
+def _prevalence_basis(source_id, sealed_baselines):
+    if source_id in sealed_baselines:
+        return {"basis": estate.BASELINE_BASIS, "source_id": source_id,
+                "baseline_sha256": sealed_baselines[source_id]["sha256"]}
+    return {"basis": estate.SLICE_BASIS}
+
+
+def _ladder_build_checks(design, entries, lint_inputs):
+    """Holdout-v2 checks on the built cases, before ``BUNDLE.json`` exists.
+
+    Every active case must be investigable: a case that cannot be investigated is
+    replaced under the declared rule in a new spec, never dropped. The counts and the
+    source-confounding cap are checked again on what was built. The leak lint is
+    recorded, not enforced; the builder decides between aliasing and reporting.
+    """
+    active = [e for e in entries if "replaced_by" not in e]
+    blocked = sorted(f"{e['key']} ({e['status']})" for e in active if e["status"] != INVESTIGABLE)
+    if blocked:
+        raise ValueError(f"{HOLDOUT_V2}: active cases that cannot be investigated: {blocked}. Replace them "
+                         "under the declared replacement rule in a new spec, and build into a new folder.")
+    return {"design": design,
+            "planned_counts_check": ladder.check_planned_counts(active, design["planned_counts"]),
+            "source_confounding": ladder.check_source_confounding(active, design["max_single_label_source_fraction"]),
+            "leak_lint": source_identifying_tokens(lint_inputs)}
 
 
 # -- evaluate ---------------------------------------------------------------------------
@@ -536,6 +959,15 @@ class RealCase:
     quadrant: str | None = None
     holdout_role: str | None = None
     seed_type: str | None = None
+    source_id: str | None = None
+    capture: str | None = None
+    hunt_rule_ids: tuple[str, ...] = ()
+    """The detectors the bundle was built with (``BUNDLE.json`` ``rule_ids``), or
+    :data:`BUNDLE_RULE_IDS_DEFAULT` for a bundle that predates the field."""
+    baseline: dict | None = field(default=None, compare=False, repr=False)
+    """The source's estate baseline when the bundle sealed one for this case, else
+    ``None`` (path prevalence then comes from the slice, as before baselines existed)."""
+    baseline_sha256: str | None = None
 
 
 def read_bundle(bundle_dir: Path) -> dict:
@@ -553,57 +985,105 @@ def real_cases(bundle_dir: Path) -> list[RealCase]:
     bundle = read_bundle(bundle_dir)
     out = []
     for entry in bundle["cases"]:
-        if entry["status"] != INVESTIGABLE:
+        if entry["status"] != INVESTIGABLE or "replaced_by" in entry:
             continue
         telemetry = load_telemetry(Path(bundle_dir) / "cases" / entry["key"])
         if telemetry_digest(telemetry, 2) != entry["telemetry_sha256"]:
             raise ValueError(f"case {entry['key']!r}: telemetry differs from the sealed bundle")
+        baseline, baseline_sha256 = _case_baseline(bundle_dir, bundle, entry)
         link = entry["link"]
         out.append(RealCase(
             entry["key"], telemetry, entry["expected_decision"], tuple(entry["useful_ids"]),
             EvidenceAssertion.from_dict(link) if link else None, tuple(entry["case_ids"]),
             bundle.get("seed_mode", DETECTION), tuple(entry["anchor_ids"]),
             **pilot.case_metadata(entry),
+            hunt_rule_ids=tuple(bundle.get("rule_ids") or BUNDLE_RULE_IDS_DEFAULT),
+            baseline=baseline, baseline_sha256=baseline_sha256,
         ))
     return out
 
 
+def _case_baseline(bundle_dir, bundle, entry):
+    """The case's sealed baseline, re-verified against ``BUNDLE.json``, or ``(None, None)``."""
+    basis = entry.get("prevalence_basis")
+    if basis is None or basis["basis"] == estate.SLICE_BASIS:
+        return None, None
+    sealed = (bundle.get("baselines") or {}).get(basis["source_id"])
+    if sealed is None or sealed["sha256"] != basis["baseline_sha256"]:
+        raise ValueError(f"case {entry['key']!r}: its baseline is not the one the bundle sealed")
+    data = (Path(bundle_dir) / sealed["file"]).read_bytes()
+    if hashlib.sha256(data).hexdigest() != sealed["sha256"]:
+        raise ValueError(f"case {entry['key']!r}: baseline {sealed['file']} differs from the sealed bundle")
+    baseline = json.loads(data)
+    estate.validate_baseline(baseline)
+    return baseline, sealed["sha256"]
+
+
+# The rule set a bundle without a recorded ``rule_ids`` was built with. Every such bundle
+# predates v8's rules: the field and ATH-013/014/015 arrived together. A detection-mode
+# bundle's sealed incidents were correlated from exactly these findings, so re-deriving
+# them with a larger registry can change -- or break -- the incident.
+BUNDLE_RULE_IDS_DEFAULT: tuple[str, ...] = RULE_IDS_BEFORE_V8
+
+
 def prepare(case: RealCase):
-    """Re-derive the incident from the sealed slice; it must be the one the bundle recorded."""
-    hunt = run_hunt(case.telemetry)
+    """Re-derive the incident from the sealed slice; it must be the one the bundle recorded.
+
+    The hunt runs the rules the bundle was built with (:attr:`RealCase.hunt_rule_ids`), not
+    whatever the registry holds today, so a rule added later cannot change a sealed case.
+    """
+    hunt = run_hunt(case.telemetry, rule_ids=list(case.hunt_rule_ids or BUNDLE_RULE_IDS_DEFAULT))
     if case.seed_mode == ANALYST:
         incident = analyst_incident(case.telemetry, case.anchor_ids)
         if tuple(incident.event_ids) != case.case_ids:
             raise ValueError(f"case {case.key!r}: the analyst seed no longer matches the sealed bundle")
         # Detector findings stay available as context, as an analyst's other alerts would.
-        return [*hunt.findings, *incident.findings], incident, build_environment_model(case.telemetry)
+        return [*hunt.findings, *incident.findings], incident, case_environment(case)
     incidents = [c for c in correlate(hunt.findings, case.telemetry) if tuple(c.event_ids) == case.case_ids]
     if len(incidents) != 1:
         raise ValueError(f"case {case.key!r}: the sealed incident no longer correlates identically")
-    return list(hunt.findings), incidents[0], build_environment_model(case.telemetry)
+    return list(hunt.findings), incidents[0], case_environment(case)
+
+
+def case_environment(case: RealCase):
+    """The slice's environment; path prevalence from the estate baseline when one is sealed.
+
+    Which was used is on the model (``prevalence_basis``): ``slice``, or
+    ``estate-baseline:<source_id>``. Detection above always ran on the slice.
+    """
+    return estate.apply_baseline(build_environment_model(case.telemetry), case.baseline)
 
 
 def manifest(bundle_dir: Path) -> list[dict]:
     return [{"key": c.key, "telemetry_sha256": telemetry_digest(c.telemetry, 2),
              "expected_decision": c.expected_decision, "useful_ids": list(c.useful_ids),
              "link": c.link.to_dict() if c.link else None, "case_ids": list(c.case_ids),
-             "seed_mode": c.seed_mode, **pilot.case_metadata(c)}
+             "seed_mode": c.seed_mode, **pilot.case_metadata(c),
+             **({"baseline_sha256": c.baseline_sha256} if c.baseline_sha256 else {})}
             for c in real_cases(bundle_dir)]
 
 
 def _not_investigable(bundle):
     return [{"key": e["key"], "status": e["status"], "expected_decision": e["expected_decision"],
              **pilot.case_metadata(e)}
-            for e in bundle["cases"] if e["status"] != INVESTIGABLE]
+            for e in bundle["cases"] if e["status"] != INVESTIGABLE and "replaced_by" not in e]
 
 
 def _detection_statuses(bundle):
-    return {e["key"]: e.get("detection_status", e["status"]) for e in bundle["cases"]}
+    return {e["key"]: e.get("detection_status", e["status"]) for e in bundle["cases"] if "replaced_by" not in e}
 
 
 def make_freeze(bundle_dir, model_description, model_configuration, repeats=1, profile=None):
+    """Seal everything a run needs before any row exists.
+
+    For a holdout-v2 bundle, ``model_configuration`` maps each d1 arm's name to its
+    client configuration, and ``profile`` must be ``None``: the arms name their own
+    profiles in the spec.
+    """
     if repeats < 1:
         raise ValueError("repeats must be positive")
+    if read_bundle(bundle_dir).get("protocol") == HOLDOUT_V2:
+        return _ladder_freeze(bundle_dir, model_description, model_configuration, repeats, profile)
     profile = profile or StableContextProfile()
     bundle = read_bundle(bundle_dir)
     seed_mode = bundle.get("seed_mode", DETECTION)
@@ -629,10 +1109,53 @@ def make_freeze(bundle_dir, model_description, model_configuration, repeats=1, p
     return {**body, "freeze_sha256": sha256_json(body)}
 
 
+def _ladder_freeze(bundle_dir, model_description, arm_configurations, repeats, profile):
+    """A holdout-v2 freeze: one bundle, N named arms, each sealed with its profile hash."""
+    if profile is not None:
+        raise ValueError(f"the {HOLDOUT_V2} arms name their own profiles in the spec; do not pass one")
+    if repeats != ladder.FIXED_RULES["repeats"]:
+        raise ValueError(f"the {HOLDOUT_V2} protocol runs exactly 1 repeat")
+    bundle = read_bundle(bundle_dir)
+    built = bundle[ladder.DESIGN_KEY]
+    design = built["design"]
+    seed_mode = bundle.get("seed_mode", DETECTION)
+    cases = manifest(bundle_dir)
+    not_investigable = _not_investigable(bundle)
+    if not_investigable:
+        raise ValueError(f"{HOLDOUT_V2}: every active case must be investigable")
+    everything = [*cases, *not_investigable]
+    missing = [e["key"] for e in everything if any(e.get(f) is None for f in ladder.CASE_FIELDS)]
+    if missing:
+        raise ValueError(f"the {HOLDOUT_V2} protocol needs {', '.join(ladder.CASE_FIELDS)} on every case: {missing}")
+    # Re-checked here, on exactly the cases this freeze will expect rows for.
+    ladder.check_planned_counts(everything, design["planned_counts"])
+    confounding = ladder.check_source_confounding(everything, design["max_single_label_source_fraction"])
+    arms = ladder.resolve_arms(design, arm_configurations or {})
+    lint = built["leak_lint"]
+    body = {"version": ladder.LADDER_VERSION,
+            "protocol": {**protocol_for(seed_mode), **ladder.HOLDOUT_V2_PROTOCOL,
+                         "holdout_rules": ladder.sealed_rules(design, arms)},
+            "split": SPLIT, "repeats": repeats, "seed_mode": seed_mode, "seed_policy": bundle.get("seed_policy"),
+            "bundle_name": bundle["name"], "bundle_sha256": bundle["bundle_sha256"],
+            "not_investigable": not_investigable, "detection_status": _detection_statuses(bundle),
+            "replaced": [{"key": e["key"], "replaced_by": e["replaced_by"], "reason": e["replacement_reason"],
+                          "status": e["status"], "expected_decision": e["expected_decision"], **pilot.case_metadata(e)}
+                         for e in bundle["cases"] if "replaced_by" in e],
+            "source_confounding": confounding,
+            "leak_lint": {**{k: lint[k] for k in ("applicable", "sources", "tokens_seen", "by_kind")},
+                          "identifying_tokens": len(lint["identifying_tokens"])},
+            "source_sha256": pilot.source_hash(), "manifest": cases, "arms": arms,
+            "model": model_description,
+            "runtime": {"python": platform.python_version(), "pandas": pd.__version__, "platform": platform.platform()}}
+    return {**body, "freeze_sha256": sha256_json(body)}
+
+
 def validate_freeze(freeze, bundle_dir):
     body = {k: v for k, v in freeze.items() if k != "freeze_sha256"}
     if sha256_json(body) != freeze["freeze_sha256"]:
         raise ValueError("freeze contents were altered")
+    if freeze.get("version") == ladder.LADDER_VERSION:
+        return _validate_ladder_freeze(freeze, bundle_dir)
     if freeze.get("version") != VERSION:
         raise ValueError("not a real-case freeze")
     if read_bundle(bundle_dir)["bundle_sha256"] != freeze["bundle_sha256"]:
@@ -642,6 +1165,20 @@ def validate_freeze(freeze, bundle_dir):
     profile = pilot.profile_for(freeze["profile"]["version"])
     if freeze["profile_sha256"] != profile.sha256() or freeze["profile"] != profile.to_dict():
         raise ValueError("operational profile changed")
+    if (freeze["runtime"]["python"] != platform.python_version()
+            or freeze["runtime"]["pandas"] != pd.__version__):
+        raise ValueError("Python or pandas version differs from the freeze")
+
+
+def _validate_ladder_freeze(freeze, bundle_dir):
+    if read_bundle(bundle_dir)["bundle_sha256"] != freeze["bundle_sha256"]:
+        raise ValueError("bundle differs from the one frozen")
+    if freeze["source_sha256"] != pilot.source_hash() or freeze["manifest"] != manifest(bundle_dir):
+        raise ValueError("code or telemetry changed; create a new freeze and output directory")
+    for arm in freeze["arms"]:
+        profile = pilot.profile_for(arm["profile_name"])
+        if arm["profile_sha256"] != profile.sha256() or arm["profile"] != profile.to_dict():
+            raise ValueError(f"operational profile of arm {arm['name']!r} changed")
     if (freeze["runtime"]["python"] != platform.python_version()
             or freeze["runtime"]["pandas"] != pd.__version__):
         raise ValueError("Python or pandas version differs from the freeze")
@@ -721,7 +1258,58 @@ def holdout_verdict(rules, cases, rows, *, scripted=False):
             "conclusion": "investigative value not demonstrated" if failing else "investigative value demonstrated"}
 
 
+def _ladder_evaluate(freeze, scripted=False):
+    """Evaluate one case as a named arm: its engine under its profile, recorded on the row."""
+    arms = ladder.arms_by_name(freeze)
+
+    def evaluate(case, arm_name, client, *, profile):
+        arm = arms[arm_name]
+        row, report = evaluate_case(case, arm["engine"], client, scripted=scripted, profile=profile)
+        row.update(arm=arm_name, engine=arm["engine"], profile_sha256=arm["profile_sha256"])
+        return row, report
+
+    return evaluate
+
+
+def _check_client(freeze, arm, client):
+    description = client.describe()
+    if (client.configuration() != arm["model_configuration"]
+            or any(description[k] != freeze["model"][k] for k in ("digest", "daemon_version"))):
+        raise ValueError(f"model identity or configuration differs from the freeze (arm {arm['name']!r})")
+
+
+def run_ladder_rows(out, freeze, cases, clients, arm_names=None, *, scripted=False):
+    """Run every missing row of the selected arms (all by default), arm by arm.
+
+    ``clients`` maps each selected d1 arm's name to its model client; deterministic arms
+    need none. Rows are ``rows/<case>_<arm>_1.json``, the same layout as before. Arm
+    names cannot contain ``_``, so a name is never ambiguous. Returns 3 when the RAM
+    guard blocks a row, as :func:`pilot.run_rows` does. ``scripted`` labels every row
+    as scripted (tests only); it skips the model identity check, and a scripted row
+    voids the verdict.
+    """
+    arms = [a for a in freeze["arms"] if arm_names is None or a["name"] in arm_names]
+    evaluate = _ladder_evaluate(freeze, scripted)
+    for arm in arms:
+        model_arm = arm["engine"] == "d1"
+        client = clients.get(arm["name"]) if model_arm else None
+        if model_arm and client is None:
+            raise ValueError(f"arm {arm['name']!r} needs a model client")
+        if model_arm and not scripted:
+            _check_client(freeze, arm, client)
+        profile = pilot.profile_for(arm["profile_name"])
+        for case in cases:
+            if pilot.run_row(out, freeze, case, arm["name"], 1, client, profile, evaluate,
+                             model_arm=model_arm, validate=ladder.validate_row):
+                return 3
+    return 0
+
+
 def summarise(freeze, rows, attempts=()):
+    """The summary of a run. There is no option to choose arms: a holdout-v2 freeze
+    names its primary and baseline, and the verdict is computed for them alone."""
+    if freeze.get("version") == ladder.LADDER_VERSION:
+        return {**ladder.summarise_ladder(freeze, rows, attempts), **_bundle_facts(freeze)}
     summary = pilot.summarise(freeze, rows, attempts)
     counts = {}
     for item in freeze["not_investigable"]:
@@ -735,6 +1323,19 @@ def summarise(freeze, rows, attempts=()):
             "not_investigable": freeze["not_investigable"], "not_investigable_counts": counts,
             "limitations": freeze["protocol"]["limits"],
             **_holdout_summary(freeze, rows, summary)}
+
+
+def _bundle_facts(freeze):
+    counts = {}
+    for item in freeze["not_investigable"]:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    detected = sum(status == INVESTIGABLE for status in freeze["detection_status"].values())
+    return {"evaluation": freeze["protocol"]["evaluation"], "seed_mode": freeze["seed_mode"],
+            "seed_policy": freeze.get("seed_policy"),
+            "detected_by_ath": f"{detected}/{len(freeze['detection_status'])}",
+            "bundle_sha256": freeze["bundle_sha256"], "investigable_cases": len(freeze["manifest"]),
+            "not_investigable": freeze["not_investigable"], "not_investigable_counts": counts,
+            "limitations": freeze["protocol"]["limits"]}
 
 
 def _holdout_summary(freeze, rows, summary):
@@ -784,9 +1385,12 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, help="Results directory (freeze/run/summarise)")
     parser.add_argument("--model", default="qwen3.5:9b")
     parser.add_argument("--repeats", type=int, default=1)
-    parser.add_argument("--profile", choices=("operational-v2", "operational-v3", "operational-v4", "operational-v5", "operational-v6", "operational-v7"),
-                        default="operational-v5", help="Profile for a new freeze; runs use the frozen profile")
-    parser.add_argument("--arm", choices=("both", "deterministic", "d1"), default="both")
+    parser.add_argument("--profile", default=None,
+                        help="Profile for a new freeze (any name profile_for knows; default operational-v5). "
+                             "Runs use the frozen profile. Not accepted for holdout-v2, whose arms name their own.")
+    parser.add_argument("--arm", default="both",
+                        help="Rows to run: both, deterministic or d1; for a holdout-v2 freeze, both (every arm), "
+                             "deterministic (every deterministic arm) or one arm's name. Never changes the summary.")
     args = parser.parse_args(argv)
     if args.command == "build":
         if args.spec is None:
@@ -803,16 +1407,30 @@ def main(argv=None):
         parser.error(f"{args.command} needs --out")
     refuse_frozen_path(args.out, pilot.ROOT)
     if args.command == "freeze":
-        profile = pilot.profile_for(args.profile)
-        client = pilot._client(args.model, profile)
-        freeze = make_freeze(args.bundle, client.describe(), client.configuration(), args.repeats, profile)
+        if read_bundle(args.bundle).get("protocol") == HOLDOUT_V2:
+            if args.profile is not None:
+                parser.error(f"{HOLDOUT_V2} arms name their own profiles in the spec; --profile is not accepted")
+            freeze = _ladder_freeze_from_cli(args)
+        else:
+            try:
+                profile = pilot.profile_for(args.profile or "operational-v5")
+            except ValueError as error:
+                parser.error(f"--profile: {error}")
+            client = pilot._client(args.model, profile)
+            freeze = make_freeze(args.bundle, client.describe(), client.configuration(), args.repeats, profile)
         pilot.write_new(args.out / "FREEZE.json", freeze)
         print(json.dumps({"freeze_sha256": freeze["freeze_sha256"], "investigable": len(freeze["manifest"]),
                           "not_investigable": len(freeze["not_investigable"])}), flush=True)
         return 0
     freeze = json.loads((args.out / "FREEZE.json").read_text(encoding="utf-8"))
     validate_freeze(freeze, args.bundle)
-    if args.command == "run":
+    if args.command == "run" and freeze.get("version") == ladder.LADDER_VERSION:
+        code = _run_ladder_from_cli(parser, args, freeze)
+        if code:
+            return code
+    elif args.command == "run":
+        if args.arm not in ("both", "deterministic", "d1"):
+            parser.error("--arm must be both, deterministic or d1 for this freeze")
         profile = pilot.profile_for(freeze["profile"]["version"])
         client = pilot._client(freeze["model_configuration"]["model"], profile)
         code = pilot.run_rows(args.out, freeze, real_cases(args.bundle), client, profile, args.arm, evaluate_case)
@@ -823,6 +1441,33 @@ def main(argv=None):
     (args.out / "SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
     return 0
+
+
+def _ladder_freeze_from_cli(args):
+    design = read_bundle(args.bundle)[ladder.DESIGN_KEY]["design"]
+    configurations, description = {}, None
+    for arm in design["arms"]:
+        if arm["engine"] == "d1":
+            client = pilot._client(args.model, pilot.profile_for(arm["profile"]))
+            configurations[arm["name"]] = client.configuration()
+            description = description or client.describe()
+    return make_freeze(args.bundle, description, configurations, args.repeats)
+
+
+def _run_ladder_from_cli(parser, args, freeze):
+    arms = ladder.arms_by_name(freeze)
+    if args.arm == "both":
+        selected = list(arms)
+    elif args.arm == "deterministic":
+        selected = [name for name, arm in arms.items() if arm["engine"] == "deterministic"]
+    elif args.arm in arms:
+        selected = [args.arm]
+    else:
+        parser.error(f"--arm must be both, deterministic or one of {sorted(arms)}")
+    clients = {name: pilot._client(arms[name]["model_configuration"]["model"],
+                                   pilot.profile_for(arms[name]["profile_name"]))
+               for name in selected if arms[name]["engine"] == "d1"}
+    return run_ladder_rows(args.out, freeze, real_cases(args.bundle), clients, selected)
 
 
 if __name__ == "__main__":

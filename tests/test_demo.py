@@ -233,7 +233,7 @@ def test_measured_numbers_match_the_results_document():
 
 def test_landing_page_states_the_headline_and_its_limits(run):
     """The page must say NOT demonstrated, show the failure numbers from the constant,
-    and state the Kubernetes and v7 limits, not only link to them."""
+    and state the Kubernetes and v8 limits, not only link to them."""
     page = (run["out"] / "index.html").read_text(encoding="utf-8")
     h = demo.HOLDOUT_V1_WINDOWS
     assert "NOT demonstrated" in page
@@ -241,7 +241,7 @@ def test_landing_page_states_the_headline_and_its_limits(run):
                  f"{h['deterministic_abstained']}/{h['deterministic_rows']}", f"{h['balanced_accuracy']:.2f}"):
         assert text in page
     assert "Kubernetes malicious discrimination was <b>not evaluated</b>" in page
-    assert "v7 safety fix is in progress" in page and "fresh" in page
+    assert "operational-v8, is implemented" in page and "fresh holdout (holdout-v2)" in page
 
 
 def test_demo_refuses_a_folder_it_did_not_write(tmp_path):
@@ -252,3 +252,70 @@ def test_demo_refuses_a_folder_it_did_not_write(tmp_path):
     assert cli.main(["demo", "--out", str(tmp_path)]) == 2
     assert keep.read_text(encoding="utf-8") == "mine"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt"]
+
+
+LADDER_DOC = PROJECT_ROOT / "docs" / "v8-dev-seen-ladder.md"
+_COUNT = r"(\d+)/(\d+)"
+
+
+def _ladder_tables(doc: str) -> tuple[list[list[str]], list[list[str]]]:
+    """The primary-case table and the cost table, as lists of cells, header rows dropped."""
+    def table(heading):
+        section = re.search(rf"^## {re.escape(heading)}.*?(?=^## )", doc, re.M | re.S)
+        assert section, heading
+        rows = [[c.strip() for c in line.strip().strip("|").split("|")]
+                for line in section.group(0).splitlines() if line.startswith("|")]
+        return rows[2:]
+    return table("Primary Windows cases"), table("Cost, primary cases")
+
+
+def test_dev_seen_ladder_matches_its_document():
+    """The DEV-SEEN panel's numbers live in one constant. Each rung's counts are parsed out
+    of the primary table of docs/v8-dev-seen-ladder.md, and the cost ratios are recomputed
+    from its cost table, so the page cannot drift from the evidence."""
+    doc = LADDER_DOC.read_text(encoding="utf-8")
+    v = demo.DEV_SEEN_V8_LADDER
+    primary, cost = _ladder_tables(doc)
+    assert [r[0].split(" ")[0] for r in primary] == [r["rung"] for r in v["rungs"]]
+    fields = {1: ("correct", "cases"), 2: ("malicious_correct", "malicious_cases"),
+              3: ("benign_correct", "benign_cases"), 5: ("unsafe_clears", "malicious_cases"),
+              6: ("false_accusations", "benign_cases"), 7: ("abstentions", "cases"),
+              8: ("complete", "cases")}
+    for cells, rung in zip(primary, v["rungs"], strict=True):
+        assert re.search(r"\(([^)]*)\)", cells[0]).group(1).lstrip("+ ") == rung["adds"].lstrip("+ ")
+        for column, (key, total) in fields.items():
+            match = re.search(_COUNT, cells[column])
+            assert match, (rung["rung"], column, cells[column])
+            assert (int(match[1]), int(match[2])) == (rung[key], v[total]), (rung["rung"], key)
+    tokens = {r[0]: float(r[1].split(" ")[0].replace(",", "")) for r in cost}
+    latency = {r[0]: float(r[3].split(" ")[0]) for r in cost}
+    assert round(tokens["v8"] / tokens["v6"], 1) == v["token_ratio"]
+    assert round(latency["v8"] / latency["v6"], 1) == v["latency_ratio"]
+    assert f"**{v['token_ratio']}× the tokens**" in doc and f"**{v['latency_ratio']}× the median latency**" in doc
+    assert f"{v['unusable_rounds']} of {v['model_rounds']} model rounds" in doc
+    assert f"`{v['run_id']}`" in doc and v["model"] in doc
+    assert "Guard v2 and the no-probe rule never fired" in doc
+    assert "**Not a result.**" in doc
+
+
+def test_dev_seen_panel_follows_the_sealed_headline_and_claims_no_result(run):
+    """The sealed v6 run stays the headline. The DEV-SEEN panel comes after it, says it is
+    not a result and that the cases were seen, links its document, and never uses the word
+    "result" except as "not a result"."""
+    page = (run["out"] / "index.html").read_text(encoding="utf-8")
+    measured = page[page.index('<section id="measured">'):]
+    headline = measured.index("Investigative value on Windows: NOT demonstrated.")
+    start = measured.index('<aside class="devseen"')
+    assert headline < start
+    panel = measured[start:measured.index("</aside>", start)]
+    assert "Dev re-run on seen cases: v6 → v8 (not a result)" in panel
+    assert "not a result" in panel and "seen" in panel and "holdout-v2" in panel
+    assert len(re.findall(r"(?i)result", panel)) == len(re.findall(r"(?i)not a result", panel))
+    assert "demonstrated" not in panel.lower()
+    assert f'href="{demo.REPO}docs/v8-dev-seen-ladder.md"' in panel and LADDER_DOC.is_file()
+    v = demo.DEV_SEEN_V8_LADDER
+    for r in v["rungs"]:
+        assert f"<b>{r['rung']}</b>" in panel
+    v8 = v["rungs"][-1]
+    assert f"{v8['correct']}/{v['cases']}" in panel and f"{v['token_ratio']}×" in panel
+    assert "never fired" in panel and "fails closed" in panel

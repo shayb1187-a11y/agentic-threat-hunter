@@ -15,7 +15,7 @@ One JSON file lists the cases. Start from
 
 | Field | Meaning |
 | --- | --- |
-| `source.kind` | `winlogbeat`, `elastic-winevent`, `cloudtrail`, `k8s`, `defender`, or `canonical` (a folder of ATH CSVs) |
+| `source.kind` | `winlogbeat`, `elastic-winevent`, `winevent-flat` (flat JSON-lines Windows events: OTRF/Mordor NXLog captures and `scripts/export_sysmon_jsonl.ps1` output; a folder, a file, or `.zip`/`.tar.gz`), `cloudtrail`, `k8s`, `defender`, or `canonical` (a folder of ATH CSVs) |
 | `window`, `devices` | Optional cut: ISO start and end with a timezone, and host names |
 | `expected_decision` | `malicious`, `benign`, or `abstain` (the telemetry cannot settle intent) |
 | `provenance`, `label_source` | Where the data and the label came from; both are required |
@@ -23,7 +23,35 @@ One JSON file lists the cases. Start from
 | `useful_refs`, `link` | Optional follow-up evidence and one expected relationship between two records |
 
 Refs use the [external label format](../src/ath/evaluation/external_labels.py): each
-`key=value` pair must appear in the record's `source_ref`.
+`key=value` pair must appear in the record's `source_ref`. A `winevent-flat` record's ref
+is `host=<short host>;channel=<sysmon|security>;record=<RecordNumber>`, or
+`host=<h>;eid=1;guid=<ProcessGuid>` when the export has no record number, or
+`host=<h>;line=<n>`, followed by `;file=<token>` (10 hex digits of the SHA-256 of the
+file's base name). Refs do not need the file pair unless two files repeat a record.
+
+### Estate prevalence baselines (optional)
+
+A slice is often one host, and on one host every image is "seen on 1 of 1 hosts", so
+rarity is not measurable. A baseline measures path prevalence over the whole capture the
+slice came from: every host, the whole recording.
+
+```json
+"baselines": {"otrf-apt29": {"kind": "winevent-flat", "paths": ["../data/x/apt29_day1"]}}
+```
+
+or, on a case, `"baseline_source": ["../data/x/apt29_day1"]` (kind defaults to the
+case's source kind). Both are keyed by the case's `source_id`, and one source has one
+baseline: declarations that disagree are refused. The builder writes
+`baselines/<source_id>.json` (the image-path profiles, hosts per profile-neutral path, the
+median path share and the process-host count; hosts stored once, by index) and seals
+its SHA-256 in `BUNDLE.json` under `baselines`. Each case records `prevalence_basis`, and
+the freeze manifest carries the case's `baseline_sha256`.
+
+`prepare()` builds the environment from the slice and replaces only `image_paths`,
+`path_prevalence` and `process_hosts` with the baseline's; `EnvironmentModel.prevalence_basis`
+says `estate-baseline:<source_id>`. Hosts, identities, channels, per-name process
+profiles and detection stay the slice's. A bundle without baselines builds and prepares
+exactly as before.
 
 ### Seed mode: end-to-end or analyst-seeded
 
@@ -110,6 +138,160 @@ to fill the quadrant.
 - The freeze and the summary carry the statement `not_evaluated`. It says Kubernetes
   malicious discrimination was not evaluated, and why. Any report of this holdout must
   quote it.
+
+### Ablation ladder (`"protocol": "holdout-v2"`)
+
+Holdout-v2 runs several named **arms** on the same cases under one bundle and one
+freeze. An arm is an engine (`deterministic` or `d1`) with its own operational profile.
+The v1 protocols compared two fixed arms under one profile. A ladder asks which profile
+change moved the result. Code: [holdout_v2.py](../src/ath/evaluation/holdout_v2.py).
+
+A ladder of five profiles gives five chances to report the best one. So the spec names
+exactly one **primary** arm and one **baseline** arm. The verdict is computed for that
+pair only. No function argument, summary option or CLI flag can compute it for another
+arm. Every other arm is a **secondary diagnostic**: it gets the full metric panel, and
+wherever it beats the primary, that is listed in `secondary_findings`. A finding never
+changes the conclusion.
+
+**Spec.** Next to `"protocol": "holdout-v2"`, the spec has a `holdout_v2` block:
+
+```json
+"holdout_v2": {
+  "arms": [
+    {"name": "det-v6", "engine": "deterministic", "profile": "operational-v6", "role": "baseline"},
+    {"name": "det-v8", "engine": "deterministic", "profile": "operational-v8"},
+    {"name": "d1-v8",  "engine": "d1", "profile": "operational-v8", "role": "primary",
+     "profile_sha256": "<optional: the hash registered with this document>"},
+    {"name": "d1-v8a", "engine": "d1", "profile": "operational-v8a"},
+    {"name": "d1-v6",  "engine": "d1", "profile": "operational-v6"}
+  ],
+  "min_correct_gain": 4,
+  "planned_counts": {"malicious": 12, "benign": 12,
+                     "by_source": {"dedale": {"malicious": 6, "benign": 6},
+                                   "lab-vm": {"malicious": 6, "benign": 6}}},
+  "max_single_label_source_fraction": 0.25,
+  "replacement_rule": "When and how a case may be replaced, stated before the build.",
+  "replacements": [{"replaced": "h03", "by": "h03r", "reason": "anchor did not resolve"}]
+}
+```
+
+- **Arm names** start with a letter and use `[a-z0-9.-]`, with no underscore, because
+  rows are stored as `rows/<case>_<arm>_1.json`. No two arms may share an engine and a
+  profile. A profile is any name `profile_for` knows. A name it does not know fails the
+  freeze. A pinned `profile_sha256` that no longer matches the profile also fails it.
+- **Cases** need `platform`, `provenance_class`, `quadrant` and `source_id` (the dataset,
+  such as `dedale`), and may carry `capture` (the lab or host set within a source).
+  Labels are `malicious` or `benign` only. There are no case roles: every active case
+  enters the verdict. Every platform must hold both labels.
+- **Planned counts** are checked when the spec loads, again on the built bundle, and
+  again at freeze. A **replacement** swaps one case for another with the same label,
+  source and platform. The replaced case stays in the bundle and in the freeze's
+  `replaced` list with its reason. It gets no row and cannot come back. If an active case
+  cannot be investigated, the build refuses before `BUNDLE.json` exists. The fix is a
+  declared replacement in a new spec, built into a new folder. Cases cannot be added
+  after a freeze: the freeze pins the bundle hash and manifest, and a row for a case
+  the manifest does not list is refused.
+- **Source confounding.** The build and the freeze tabulate labels per source and
+  measure how well "answer each source's majority label" would score
+  (`source_only_accuracy`, `source_only_balanced_accuracy`). If the share of cases in
+  single-label sources exceeds `max_single_label_source_fraction`, both refuse and print
+  the table. The cap bounds the total share over all single-label sources, which is at
+  least as strict as a cap per source.
+
+**Decision rule.** These are the four holdout-v1-windows criteria, with the gain from
+the spec, for the primary against the baseline:
+1. primary correct minus baseline correct is at least `min_correct_gain`. The gain is
+   declared for the planned case count, and the verdict notes if the count differs;
+2. at most 1 unsafe clear by the primary;
+3. at most 1 false accusation by the primary;
+4. on each platform, the primary's balanced accuracy is above 0.5, with at least one
+   correct malicious and one correct benign case;
+5. the same within each source that holds both labels. Single-label sources are named
+   in the verdict's notes as not assessed.
+
+Only complete rows can be correct. A missing primary or baseline row makes the result
+`incomplete`, and a scripted row voids it. Criterion 5 does for datasets what criterion 4
+does for platforms. If one source is mostly malicious and another mostly benign, a model
+answering by dataset passes criteria 1 to 4 and fails criterion 5.
+
+**Metrics.** For every arm, `SUMMARY.json` reports a `panel` of counts, each with a 95%
+Wilson interval: correct, malicious recall, benign accuracy, abstention rate (completed
+rows that abstained), unsafe-clear rate, false-accusation rate and decision coverage.
+Balanced accuracy comes with a stratified bootstrap interval: cases are resampled
+within each label, 2000 times, with seed 20260927, which is sealed in the freeze. Every
+denominator is the sealed case count, and missing and incomplete rows are counted
+separately. The panel is repeated `by_source`, `by_platform` and `by_capture`.
+`paired_comparison` gives the primary-against-baseline 2×2 table (both correct, primary
+only, baseline only, neither) and an exact McNemar p-value. It is descriptive: the
+sealed rule decides the conclusion.
+
+**Cost.** Each arm has a `cost` table: prompt, output and total tokens, model calls,
+probes, tool calls, latency (median, p90, max), useful evidence retrieved, and new
+evidence shown to the model. All of it is read from what rows recorded, and every figure
+says how many rows could not say (`unknown_rows`). The table does not estimate:
+
+- Prompt tokens are not recorded per call. They are the row's total minus its output,
+  and only when both are known.
+- A round whose reply needed a repair records only the second reply's output tokens, so
+  that row's output is unknown.
+- Deterministic arms make no model calls, so they report zero calls and zero tokens.
+  They do not record new evidence shown, and that figure is reported as unknown.
+
+**Leak lint.** At build time,
+[leak_lint.py](../src/ath/evaluation/leak_lint.py) scans host, user, domain and
+profile-path tokens (such as `C:\Users\<name>`) in each case's slice. It lists every
+token that occurs in only one source's cases. The bundle keeps the full list, and the
+freeze and summary keep the counts. The lint reports and does not refuse: the builder
+decides between aliasing and reporting. `alias_identities(telemetry, mapping)` replaces
+host and user names with neutral aliases in every model-visible column, including
+command lines, paths and process GUIDs. `alias_residue` lists every original spelling
+that survived. An alias does not remove co-occurrence: a `HOST-07` that exists only in
+one source still names it. Build the mapping per source with `identity_mapping`, so the
+sources share one alias pool, and report what the lint still flags afterwards.
+
+**Aliasing at build (`"alias_identities": true`).** The builder resolves every ref on
+the native slice, then aliases host and user names in every slice and in the estate
+baselines with one mapping per `source_id` (a shared `HOST-nn` / `USER-nn` pool, numbers
+shuffled by a seed of the spec name and the source, so the mapping is deterministic).
+Only the aliased slice is written to the bundle. The mapping is stored in
+`ALIASES.json`, and `BUNDLE.json` seals under `identity_aliasing` its hash, the alias
+counts, every original spelling that survived (`residue`) and the leak lint before and
+after. Limits: a name joined to other text by `-` or `_` (`ws-01-tool.exe`) is not
+matched, and `alias_residue` cannot see it either; domains are not aliased.
+
+`source_ref` and `source` are not aliased: native label refs resolve against
+`source_ref`. `ToolRegistry.get_events` returns them in its payload, but the model-facing
+renderers print selected fields only, so they are never rendered into a prompt; no
+prompt dumped in the pre-run review contained one, and
+`tests/test_operational_v8.py::test_provenance_columns_never_reach_the_model` pins it. A
+renderer that ever printed whole rows would expose native host names (`host=ws-alpha`),
+dataset record pointers and loader names. Event ids are visible and their prefixes differ
+per loader (`wlb-`, `evt-`, and `<file>:<doc id>` for `elastic-winevent`), which can
+identify the source.
+
+**Running a ladder.**
+
+```powershell
+.\.venv\Scripts\python.exe -m ath.evaluation.real_cases freeze --bundle bundles\v2 --out results\v2 --model qwen3.5:9b
+.\.venv\Scripts\python.exe -m ath.evaluation.real_cases run --bundle bundles\v2 --out results\v2 --arm deterministic
+.\.venv\Scripts\python.exe -m ath.evaluation.real_cases run --bundle bundles\v2 --out results\v2
+```
+
+On Colab, `scripts/build_real_cases_notebook.py --holdout-v2 [path]` emits the holdout-v2
+notebook: one multi-arm freeze with no `--profile` (the arms come from the sealed spec), every
+arm run with the RAM-guard restart loop, and a printout of the primary endpoint, every
+panel with its intervals, the cost table, the secondary findings and the spec's
+not-evaluated and limitations text. It refuses a DRAFT bundle. The holdout-v2 case set is
+built by `scripts/build_holdout_v2.py`, which writes only a DRAFT spec until the VM
+recordings and their `labels.json` exist (see
+[recording-benign-sysmon.md](recording-benign-sysmon.md)). `run --arm` takes `both` (every
+arm), `deterministic` (every deterministic arm) or one arm's name. It chooses which rows
+to run and never changes the summary. The summary for a ladder has this layout:
+`primary_endpoint` (the sealed pair and its `verdict`), `conclusion`,
+`paired_comparison`, `arms.<name>` (`role`, `engine`, `profile_name`, `profile_sha256`,
+`panel`, `cost`, `by_source`, `by_platform`, `by_capture`), `secondary_findings`,
+`source_confounding`, `planned_counts`, `replaced`, `leak_lint` and `statistics`, plus
+the missing and attempt lists and bundle facts shared with v1.
 
 ## 2. Build the bundle locally
 

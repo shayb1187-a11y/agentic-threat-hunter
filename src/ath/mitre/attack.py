@@ -207,9 +207,24 @@ TECHNIQUES: dict[str, Technique] = {
         _t("T1027.010", "Command Obfuscation", (Tactic.STEALTH,), "T1027"),
         _t("T1218", "System Binary Proxy Execution", (Tactic.STEALTH,), None),
         _t("T1218.011", "Rundll32", (Tactic.STEALTH,), "T1218"),
+        # Added for ATH-013 (v8). Verified against attack.mitre.org on 2026-09-27: the
+        # T1036.005 page (ATT&CK v19) names it "Match Legitimate Resource Name or
+        # Location", parent T1036 Masquerading, tactic Stealth (TA0005) -- and its own
+        # example is giving a binary "the name of a legitimate, trusted program (ex:
+        # svchost.exe)", which is the look-alike ATH-013 grades on.
+        _t("T1036", "Masquerading", (Tactic.STEALTH,), None),
+        _t("T1036.005", "Match Legitimate Resource Name or Location",
+           (Tactic.STEALTH,), "T1036"),
         # -- Credential Access ------------------------------------------------------
         _t("T1003", "OS Credential Dumping", (Tactic.CREDENTIAL_ACCESS,), None),
         _t("T1003.001", "LSASS Memory", (Tactic.CREDENTIAL_ACCESS,), "T1003"),
+        # Added for ATH-014 (v8). Verified against attack.mitre.org on 2026-09-27 --
+        # fetched, not recalled: the T1003 page lists .002 "Security Account Manager",
+        # .003 "NTDS" and .004 "LSA Secrets", all under Credential Access only. A saved
+        # SAM hive is .002, a saved SECURITY hive is .004, an NTDS.dit copy is .003.
+        _t("T1003.002", "Security Account Manager", (Tactic.CREDENTIAL_ACCESS,), "T1003"),
+        _t("T1003.003", "NTDS", (Tactic.CREDENTIAL_ACCESS,), "T1003"),
+        _t("T1003.004", "LSA Secrets", (Tactic.CREDENTIAL_ACCESS,), "T1003"),
         _t("T1110", "Brute Force", (Tactic.CREDENTIAL_ACCESS,), None),
         _t("T1110.001", "Password Guessing", (Tactic.CREDENTIAL_ACCESS,), "T1110"),
         # -- Valid Accounts: genuinely multi-tactic ---------------------------------
@@ -314,6 +329,20 @@ TECHNIQUES: dict[str, Technique] = {
         # `kubectl exec` when sufficient permissions exist, which is this rule's exact
         # evidence shape.
         _t("T1609", "Container Administration Command", (Tactic.EXECUTION,), None),
+        # -- Autostart persistence (v8, ATH-015) ------------------------------------------
+        # Verified against attack.mitre.org on 2026-09-27. T1547.001 "Registry Run Keys /
+        # Startup Folder": Persistence and Privilege Escalation. T1053.005 "Scheduled
+        # Task": the page lists Execution, Persistence, Privilege Escalation; Persistence
+        # is listed first here because that is what ATH-015 observes -- a task being
+        # *created*, not yet run.
+        _t("T1547", "Boot or Logon Autostart Execution",
+           (Tactic.PERSISTENCE, Tactic.PRIVILEGE_ESCALATION), None),
+        _t("T1547.001", "Registry Run Keys / Startup Folder",
+           (Tactic.PERSISTENCE, Tactic.PRIVILEGE_ESCALATION), "T1547"),
+        _t("T1053", "Scheduled Task/Job",
+           (Tactic.PERSISTENCE, Tactic.EXECUTION, Tactic.PRIVILEGE_ESCALATION), None),
+        _t("T1053.005", "Scheduled Task",
+           (Tactic.PERSISTENCE, Tactic.EXECUTION, Tactic.PRIVILEGE_ESCALATION), "T1053"),
     )
 }
 

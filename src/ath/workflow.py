@@ -98,7 +98,7 @@ from ath.evaluation.ablation.local import available_ram_bytes, check_ram, ram_fl
 from ath.evaluation.ablation.manifest import telemetry_digest
 from ath.evaluation.external_labels import resolve_refs
 from ath.experiments.identity import sha256_json
-from ath.hunting import run_hunt
+from ath.hunting import registered_rule_ids, run_hunt
 from ath.reporting import IndexEntry, render_index, render_markdown
 from ath.reporting.html import render_html
 from ath.telemetry.loader import Telemetry, load_telemetry
@@ -112,8 +112,7 @@ RUN = "run.json"
 INDEX = "INDEX.json"
 ATTEMPTS = "attempts"
 ENGINES = ("deterministic", "d1")
-PROFILES = ("operational-v2", "operational-v3", "operational-v4", "operational-v5", "operational-v6",
-            "operational-v7")
+PROFILES = pilot.OPERATIONAL_VERSIONS
 COMPLETE, BLOCKED = "complete", "blocked"
 VOLATILE_KEYS = frozenset({"run_id", "started_at", "called_at", "elapsed_seconds"})
 """State fields that legitimately differ between two runs of the same deterministic
@@ -468,7 +467,10 @@ class Workflow:
 
     def _investigate(self, inputs: CaseInputs, telemetry: Telemetry, seed: dict):
         case = real.RealCase(inputs.key, telemetry, inputs.expected_decision or "", (), None,
-                             tuple(seed["case_ids"]), inputs.seed_mode, tuple(seed["anchor_ids"]))
+                             tuple(seed["case_ids"]), inputs.seed_mode, tuple(seed["anchor_ids"]),
+                             # A seed stage sealed before the field existed hunted with the
+                             # registry of its day; the current one is the closest record.
+                             hunt_rule_ids=tuple(seed.get("hunt_rule_ids") or registered_rule_ids()))
         prepared = real.prepare(case)  # re-derives the sealed incident, or refuses
         client = self.session.client if self.session is not None else None
         row, report = pilot.evaluate_case(case, self.engine, client, scripted=bool(self.session and self.session.scripted),
@@ -651,10 +653,12 @@ def seed_case(telemetry: Telemetry, inputs: CaseInputs) -> dict:
     resolved = resolve_refs(inputs.anchor_refs, telemetry)
     anchor_ids = sorted({r.event_id for r in resolved.values()} - {""})
     refs = {ref: {"status": r.status, "event_ids": list(r.event_ids)} for ref, r in resolved.items()}
+    # Recorded, so the investigate stage re-derives the incident with the same detectors.
+    rule_ids = registered_rule_ids()
     if inputs.anchor_refs:
-        detection_status, incident, hunt, cases = real.select_incident(telemetry, anchor_ids)
+        detection_status, incident, hunt, cases = real.select_incident(telemetry, anchor_ids, rule_ids)
     else:  # detection with no anchor: the slice itself must hold exactly one incident
-        hunt = run_hunt(telemetry)
+        hunt = run_hunt(telemetry, rule_ids=list(rule_ids))
         cases = correlate(hunt.findings, telemetry)
         detection_status = (real.INVESTIGABLE if len(cases) == 1 else
                             real.UNDETECTED if not cases else real.AMBIGUOUS)
@@ -670,6 +674,7 @@ def seed_case(telemetry: Telemetry, inputs: CaseInputs) -> dict:
         "case_id": incident.case_id if incident else None,
         "case_ids": list(incident.event_ids) if incident else [],
         "rule_ids": sorted(incident.rule_ids) if incident else [],
+        "hunt_rule_ids": list(rule_ids),
         "seed_findings": [_finding(f) for f in incident.findings] if incident else [],
         "detection": {"findings": [_finding(f) for f in hunt.findings],
                       "correlated_incidents": [{"case_id": c.case_id, "events": len(c.event_ids),

@@ -150,12 +150,33 @@ def _known_management_tool(finding: Finding, env: EnvironmentModel) -> str | Non
 
 
 def _established_tooling(finding: Finding, env: EnvironmentModel) -> str | None:
-    """The parent process is widespread estate tooling rather than a one-off."""
+    """The parent process is widespread estate tooling rather than a one-off.
+
+    Needs more than one host to mean anything. On a one-host slice every image runs on
+    100% of the estate, so "runs on 100% of hosts" said the same of an implant as of
+    explorer.exe -- and once v8 gave analyst seeds their process metadata, it credited
+    the holdout's implant (the parent of the seeded cmd.exe) as "estate tooling".
+    Breadth that cannot be compared is not evidence of anything.
+
+    Both the minimum and the denominator are hosts with *process* telemetry
+    (env.process_hosts). Counting every host observed let a slice with one process
+    host and one logon-only host pass the minimum, and let logon-only hosts dilute (or,
+    absent, inflate) the share of hosts that ran the parent -- a host that recorded no
+    process could not have shown it running.
+    """
     parent = str(_meta(finding, "parent_process", "") or "")
     if not parent or env.is_known_security_tool(parent) is not None:
         return None  # already covered, and more specifically, by the signal above
-    reach = env.process_reach(parent)
+    process_hosts = env.process_hosts
+    if getattr(env, "prevalence_basis", "slice") != "slice":
+        # The per-name profiles below are the slice's; an estate baseline replaced only
+        # path prevalence and its denominator. Dividing slice hosts by estate hosts would
+        # mix two populations, so the slice's own process hosts are counted here.
+        process_hosts = len({host for profile in env.processes.values() for host in profile.hosts})
+    if process_hosts < 2:
+        return None
     profile = env.processes.get(parent.lower())
+    reach = len(profile.hosts) / process_hosts if profile is not None else 0.0
     if reach < 0.5 or profile is None or profile.spawned_children < 5:
         return None
     return (
@@ -275,10 +296,18 @@ def _download_present(finding: Finding, env: EnvironmentModel) -> str | None:
 
 
 def _office_parent(finding: Finding, env: EnvironmentModel) -> str | None:
-    from ath.hunting.base import OFFICE_APPLICATIONS
+    from ath.hunting.base import OFFICE_APPLICATIONS, SCRIPT_INTERPRETERS
 
     parent = str(_meta(finding, "parent_process", "") or "").lower()
     if parent not in OFFICE_APPLICATIONS:
+        return None
+    # The veto's premise is an office application starting a script interpreter. When the
+    # finding names its child and the child is not an interpreter (an office suite's own
+    # launcher starting its main binary, say), the premise does not hold. Analyst seeds
+    # carry their parent since seed enrichment, so without this check any child of an
+    # office application would be called malicious.
+    child = str(_meta(finding, "child_process", "") or _meta(finding, "process_name", "") or "").lower()
+    if child and child not in SCRIPT_INTERPRETERS:
         return None
     return f"the interpreter was spawned by {parent}, which does not run scripts legitimately"
 
@@ -374,6 +403,101 @@ def _identity_conflict(finding: Finding, env: EnvironmentModel) -> str | None:
     return None
 
 
+def _rare_user_writable_seed_images(finding: Finding, env: EnvironmentModel) -> list[dict[str, Any]]:
+    """Each image of an analyst seed -- its own, and its parent's -- that is user-writable
+    and rare here, with the facts the two gates below read.
+
+    Rarity is the same computation ATH-013 and guard v2 use
+    (:class:`~ath.environment.model.ImagePathPrevalence`, at
+    ``HuntConfig.rare_image_median_ratio``), so the layers can never disagree about what
+    "rare" means. Empty where rarity is unmeasurable (fewer than two process-reporting
+    hosts): a one-host slice cannot say anything is rare, and this does not pretend it can.
+
+    Scoped to seeds on purpose. On ATH-013's own findings this would fire every time --
+    including the LOW ones for a declared per-user publisher's updater -- and there the
+    rule's severity already speaks.
+    """
+    from ath.environment.model import image_path_key
+    from ath.hunting.base import HuntConfig
+    from ath.hunting.company import normalise_company
+    from ath.hunting.path_class import SYSTEM, USER_WRITABLE, classify_path
+    from ath.hunting.rules.image_rules import lookalike_of
+
+    if not _meta(finding, "seed"):
+        return []
+    ratio = HuntConfig().rare_image_median_ratio
+    images = []
+    for who, key in (("the seed's own image", "file_path"), ("its parent's image", "parent_file_path")):
+        path = str(_meta(finding, key, "") or "")
+        if not path or classify_path(path) != USER_WRITABLE or not env.path_prevalence.is_rare(path, ratio):
+            continue
+        if key == "file_path":
+            company = normalise_company(_meta(finding, "company", _meta(finding, "signer")))
+        else:
+            # The seed records its parent's path, not the parent's company: read the image's
+            # own rows, through the per-path profile.
+            profile = env.image_paths.get(image_path_key(path))
+            company = profile.companies[0] if profile is not None and profile.companies else ""
+        lookalike = lookalike_of(path) if classify_path(path) != SYSTEM else None
+        images.append({"who": who, "path": path, "company": company, "lookalike": lookalike,
+                       "fraction": env.path_prevalence.fraction(path)})
+    return images
+
+
+def _rare_user_writable_seed_image(finding: Finding, env: EnvironmentModel) -> str | None:
+    """Disqualifier: an analyst seed whose image -- or whose parent's image -- is a rare
+    binary in a user-writable path.
+
+    A binary the estate does not normally run, from a directory any user can write into,
+    is the shape ATH-013 detects, and a seed that is one, or was started by one, must not
+    be reassured away. But rarity in a user-writable folder is also the shape of a per-user
+    updater part-way through a rollout: on the benign DEDALE day D01 this fired, as a veto,
+    on 30 benign OneDrive seeds and dispositioned each one malicious. So on its own it only
+    withdraws reassurance (``needs_review``); :func:`_rare_user_writable_seed_image_corroborated`
+    is the veto, and it needs a second fact on the same image.
+    """
+    images = _rare_user_writable_seed_images(finding, env)
+    if not images:
+        return None
+    image = images[0]
+    return (
+        f"{image['who']}, {image['path']}, is in a user-writable directory and ran on "
+        f"{image['fraction']:.0%} of hosts against a median of "
+        f"{env.path_prevalence.median_fraction:.0%} for image paths here -- a binary this "
+        "estate does not normally run, from where anyone can drop one"
+    )
+
+
+def _rare_user_writable_seed_image_corroborated(finding: Finding, env: EnvironmentModel) -> str | None:
+    """Veto: a rare user-writable seed image (as above) that *also* carries a second,
+    independent fact about the same image:
+
+    * **no company string** (:func:`ath.hunting.company.normalise_company`) -- the binary
+      declares no publisher at all; or
+    * **a Windows system-binary look-alike name** outside the Windows system folder
+      (:func:`ath.hunting.rules.image_rules.lookalike_of`, ATH-013's own test) -- the real
+      ones never run from a user-writable path, so the imitation is itself evidence.
+
+    Rarity alone never incriminates; rarity plus one of these does. Neither fact is read
+    from any case: they are the two properties ATH-013 already grades on.
+    """
+    for image in _rare_user_writable_seed_images(finding, env):
+        second = []
+        if not image["company"]:
+            second.append("declares no company string")
+        if image["lookalike"] is not None:
+            target, distance = image["lookalike"]
+            second.append(f"is named {'exactly' if distance == 0 else 'like'} the Windows system binary "
+                          f"{target}, which never runs from a user-writable path")
+        if second:
+            return (
+                f"{image['who']}, {image['path']}, is a rare binary in a user-writable directory "
+                f"(on {image['fraction']:.0%} of hosts against a median of "
+                f"{env.path_prevalence.median_fraction:.0%}) and " + " and ".join(second)
+            )
+    return None
+
+
 def _high_severity(finding: Finding, env: EnvironmentModel) -> str | None:
     if finding.severity.rank <= MAX_SEVERITY_FOR_BENIGN.rank:
         return None
@@ -390,6 +514,7 @@ VETOES: tuple[tuple[str, Gate], ...] = (
     ("cleartext_external_retrieval", _cleartext_egress),
     ("sustained_interpreter_contact", _sustained_interpreter_contact),
     ("process_identity_conflict", _identity_conflict),
+    ("rare_user_writable_seed_image_corroborated", _rare_user_writable_seed_image_corroborated),
     ("graded_high_by_detection", _high_severity),
 )
 
@@ -404,6 +529,7 @@ VETOES: tuple[tuple[str, Gate], ...] = (
 # statement made with the same unearned confidence.
 DISQUALIFIERS: tuple[tuple[str, Gate], ...] = (
     ("suspiciously_regular_contact", _suspiciously_regular_contact),
+    ("rare_user_writable_seed_image", _rare_user_writable_seed_image),
 )
 
 

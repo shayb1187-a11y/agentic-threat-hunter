@@ -40,7 +40,7 @@ from ath.agent.orchestrator import InvestigationConfig, InvestigationOrchestrato
 from ath.agent.state import InvestigationStatus
 from ath.agent.tools import ToolBox
 from ath.correlation import correlate
-from ath.hunting import run_hunt
+from ath.hunting import registered_rule_ids, run_hunt
 from ath.hunting.finding import Severity
 from ath.reporting import audit_calibration, build_report, render_markdown
 from ath.telemetry import DefenderExportSource, write_normalized_telemetry
@@ -103,7 +103,7 @@ def test_existing_rules_fire_on_imported_telemetry(hunt_result) -> None:
 
 def test_all_registered_rules_run_without_error(hunt_result) -> None:
     assert hunt_result.errors == {}
-    assert len(hunt_result.rules_run) == 20
+    assert len(hunt_result.rules_run) == len(registered_rule_ids())
 
 
 def test_office_macro_attachment_detected(hunt_result) -> None:

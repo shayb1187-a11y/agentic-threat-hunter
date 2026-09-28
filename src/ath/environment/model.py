@@ -53,6 +53,8 @@ from ath.environment.channels import (
 from ath.netaddr import is_public_ip
 from ath.schema import (
     REMOTE_LOGON_TYPES,
+    SIG_INVALID,
+    SIG_UNSIGNED,
     SIG_VALID,
     describe_logon_type,
 )
@@ -288,6 +290,10 @@ class ProcessProfile:
     either way it must not inherit the trusted variant's standing."""
     hashes: tuple[str, ...] = ()
     signature_statuses: tuple[str, ...] = ()
+    """Distinct signature verdicts observed. On Winlogbeat and Elastic/HELK telemetry
+    this is always ``("unknown",)``: those loaders never set a real status (Sysmon 1
+    carries no Authenticode verdict), and ``signers`` there holds the self-declared
+    version-info ``Company`` string. Nothing may read ``unknown`` as "unsigned"."""
 
     @property
     def consistently_signed(self) -> bool:
@@ -314,6 +320,194 @@ class ProcessProfile:
             "signature_statuses": list(self.signature_statuses),
             "consistently_signed": self.consistently_signed,
         }
+
+
+@dataclass(frozen=True)
+class ImagePathProfile:
+    """How widely one exact executable path ran across the environment.
+
+    Keyed by path, not by image name, because a name is a claim a file makes about
+    itself and a path is where the sensor saw it run: ``svchost.exe`` from
+    ``C:\\Windows\\System32`` on every host and ``svchost.exe`` from a user's AppData on
+    one host share a name and nothing else. Operational-v8 renders this beside the image
+    so the model can see "seen on 1 of 9 hosts" instead of inferring a base rate.
+
+    Attributes:
+        path: The path as first recorded (original case).
+        hosts: Distinct hosts that ran it.
+        executions: Process-creation rows naming it.
+        companies: Distinct version-info company strings recorded for it, through
+            :func:`ath.hunting.company.normalise_company` (placeholders such as ``-`` are
+            no company).
+        windowed: Reach over the whole window and a recent slice, with first-seen.
+    """
+
+    path: str
+    hosts: tuple[str, ...] = ()
+    executions: int = 0
+    companies: tuple[str, ...] = ()
+    windowed: WindowedPrevalence = field(default_factory=WindowedPrevalence)
+
+
+MIN_PROCESS_HOSTS_FOR_PREVALENCE = 2
+"""Fewest hosts with process telemetry for "seen on N of M hosts" to say anything.
+
+With one host every recorded image is "seen on 1 of 1 hosts": the count cannot
+separate a program the whole estate runs from one that ran once. Below this, readers
+of :meth:`EnvironmentModel.path_reach` say prevalence is not measurable instead of
+rendering a count (see :meth:`EnvironmentModel.prevalence_unavailable`)."""
+
+
+@dataclass(frozen=True)
+class PathReach:
+    """One image path's reach, relative to this environment's own host count.
+
+    ``total_hosts`` is the number of hosts with any process-creation telemetry, not every
+    host observed: a host that only logged authentications could not have recorded the
+    image running, and counting it would understate the path's reach.
+    """
+
+    path: str
+    hosts: tuple[str, ...]
+    total_hosts: int
+    executions: int
+    first_seen: pd.Timestamp | None
+    window_hours: float
+    companies: tuple[str, ...] = ()
+
+    @property
+    def host_count(self) -> int:
+        return len(self.hosts)
+
+    @property
+    def fraction(self) -> float:
+        return self.host_count / self.total_hosts if self.total_hosts else 0.0
+
+    def render(self, detail: bool = False) -> str:
+        """``seen on N of M hosts``; with ``detail``, also runs, first-seen and the window
+        the count is relative to (a short window cannot establish what is normal)."""
+        text = f"seen on {self.host_count} of {self.total_hosts} hosts"
+        if not detail:
+            return text
+        first = self.first_seen.strftime("%m-%d %H:%M") if self.first_seen is not None else "unknown"
+        return (f"{text} with process telemetry, {self.executions} run(s), first {first}, "
+                f"in a {self.window_hours:.1f}h window")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path, "hosts": list(self.hosts), "host_count": self.host_count,
+            "total_hosts": self.total_hosts, "fraction": round(self.fraction, 4),
+            "executions": self.executions,
+            "first_seen": self.first_seen.isoformat() if self.first_seen is not None else None,
+            "window_hours": round(self.window_hours, 2), "companies": list(self.companies),
+        }
+
+
+def image_path_key(path: object) -> str:
+    """The key an image path is profiled under, or ``""`` when no path is recorded.
+
+    Windows paths (a drive letter, or any backslash) are case-insensitive on the host,
+    so they are case-folded and ``/`` is read as a backslash; any other path is kept
+    exact, because a POSIX file system is case-sensitive.
+    """
+    if path is None or (not isinstance(path, str) and pd.isna(path)):
+        return ""
+    text = str(path).strip().strip('"').strip()
+    if not text or text.lower() in ("nan", "none", "<na>"):
+        return ""
+    if "\\" in text or (len(text) > 1 and text[1] == ":"):
+        # Per-user installs fold to one path (C:\Users\*\...), the same identity
+        # ImagePathPrevalence counts on, so the model's "seen on N of M hosts" and ATH-013
+        # can never disagree about how common an image is.
+        from ath.hunting.path_class import profile_neutral_path
+
+        return profile_neutral_path(text.replace("/", "\\")).casefold()
+    return text
+
+
+@dataclass(frozen=True)
+class ImagePathPrevalence:
+    """How many hosts ran each image *path*, and what is normal for this estate.
+
+    The companion to :class:`ProcessProfile`, keyed on where the binary lives rather
+    than what it is called. ``svcmon.exe`` in one user's Temp folder and a system image
+    of the same name are different objects, and only the path tells them apart.
+
+    Paths are counted after :func:`ath.hunting.path_class.profile_neutral_path`, so one
+    per-user install on thirty profiles is one path on thirty hosts, not thirty paths on
+    one host each.
+
+    The reference point is the **median host fraction across every distinct image path
+    in this telemetry**, not a fixed number of hosts. "Rare" therefore means "rarer than
+    the typical binary here" -- the same comparison ATH-006 makes for account reach, and
+    for the same reason: an absolute ">= 3 hosts" once flagged 7 of 8 accounts.
+
+    Attributes:
+        host_count: Hosts that ran at least one process. The denominator is hosts with
+            *process* telemetry, because a host seen only in logon rows could not have
+            shown us any image at all.
+        hosts_by_path: Profile-neutral path -> hosts that ran it.
+        median_fraction: Median of ``len(hosts) / host_count`` over every path;
+            ``0.0`` when there is nothing to take a median of.
+    """
+
+    host_count: int = 0
+    hosts_by_path: dict[str, frozenset[str]] = field(default_factory=dict)
+    median_fraction: float = 0.0
+
+    def fraction(self, path: str) -> float:
+        """Share of process-reporting hosts that ran ``path`` (profile-neutral)."""
+        from ath.hunting.path_class import profile_neutral_path
+
+        if not self.host_count:
+            return 0.0
+        hosts = self.hosts_by_path.get(profile_neutral_path(path), frozenset())
+        return len(hosts) / self.host_count
+
+    @property
+    def measurable(self) -> bool:
+        """Whether rarity *can* be established here at all.
+
+        With one host every path runs on 100% of the estate and the median is 100%, so
+        nothing is rarer than anything else. That is a property of the observation, not
+        evidence that everything is common; callers must say so rather than read the
+        silence as "nothing rare".
+        """
+        return self.host_count >= 2
+
+    def is_rare(self, path: str, ratio: float = 1.0) -> bool:
+        """``path`` runs on a smaller share of hosts than ``ratio`` x the median path.
+
+        ``ratio`` is the only knob and it is relative: 1.0 is "below the typical
+        binary", 0.5 is "on fewer than half as many hosts as the typical binary".
+        """
+        if not self.measurable or not path:
+            return False
+        return self.fraction(path) < ratio * self.median_fraction
+
+
+def image_path_prevalence(processes: pd.DataFrame) -> ImagePathPrevalence:
+    """Count hosts per profile-neutral image path. One implementation, used by the
+    environment model, ATH-013 and the analyst-seed triage veto alike."""
+    from ath.hunting.path_class import profile_neutral_path
+
+    if processes.empty or "file_path" not in processes.columns:
+        return ImagePathPrevalence()
+    devices = processes["device"].astype("string").fillna("")
+    paths = processes["file_path"].astype("string").fillna("")
+    host_count = len({d for d in devices if d})
+    hosts_by_path: dict[str, set[str]] = defaultdict(set)
+    for device, path in zip(devices, paths, strict=True):
+        if device and path:
+            hosts_by_path[profile_neutral_path(path)].add(device)
+    if not hosts_by_path or not host_count:
+        return ImagePathPrevalence(host_count=host_count)
+    fractions = [len(h) / host_count for h in hosts_by_path.values()]
+    return ImagePathPrevalence(
+        host_count=host_count,
+        hosts_by_path={k: frozenset(v) for k, v in hosts_by_path.items()},
+        median_fraction=float(median(fractions)),
+    )
 
 
 @dataclass(frozen=True)
@@ -389,6 +583,20 @@ class EnvironmentModel:
     identities: dict[str, Identity] = field(default_factory=dict)
     destinations: dict[str, DestinationProfile] = field(default_factory=dict)
     processes: dict[str, ProcessProfile] = field(default_factory=dict)
+    image_paths: dict[str, ImagePathProfile] = field(default_factory=dict)
+    """Prevalence per exact image path, keyed by :func:`image_path_key`. Not in
+    :meth:`to_dict`: the serialised environment predates it and stays byte-identical."""
+    process_hosts: int = 0
+    """Hosts with any process-creation telemetry: the denominator of :meth:`path_reach`."""
+    path_prevalence: ImagePathPrevalence = field(default_factory=ImagePathPrevalence)
+    """Profile-neutral path prevalence with the estate median; see
+    :class:`ImagePathPrevalence`. Used by ATH-013 and the analyst-seed veto."""
+    prevalence_basis: str = "slice"
+    """Where ``image_paths``, ``path_prevalence`` and ``process_hosts`` were measured:
+    ``"slice"`` (this model's own telemetry) or ``"estate-baseline:<source_id>"`` when
+    :func:`ath.environment.baseline.apply_baseline` took them from the whole capture.
+    Every other field is always the slice's. Not in :meth:`to_dict`, like
+    ``image_paths``."""
     connection_patterns: dict[tuple[str, str], Any] = field(default_factory=dict)
     """Measured relationship timing, keyed by ``(host, destination)``.
 
@@ -462,6 +670,32 @@ class EnvironmentModel:
             return 0.0
         return len(profile.hosts) / len(self.hosts)
 
+    def prevalence_unavailable(self) -> str:
+        """Why host prevalence cannot be measured here, or ``""`` when it can.
+
+        Measured against :data:`MIN_PROCESS_HOSTS_FOR_PREVALENCE`: a slice with process
+        telemetry from fewer hosts renders this text in place of "seen on N of M hosts".
+        """
+        if self.process_hosts >= MIN_PROCESS_HOSTS_FOR_PREVALENCE:
+            return ""
+        return f"prevalence not measurable (process telemetry from {self.process_hosts} host(s))"
+
+    def path_reach(self, path: object) -> PathReach | None:
+        """Hosts that ran this exact image path, their fraction of the hosts with process
+        telemetry, and first-seen; ``None`` when no path is recorded or it never ran.
+
+        Relative, like :meth:`destination_reach`: "1 of 9" and "1 of 900" are different
+        facts, and the denominator is stated beside the count, never assumed.
+        """
+        profile = self.image_paths.get(image_path_key(path))
+        if profile is None:
+            return None
+        return PathReach(
+            path=profile.path, hosts=profile.hosts, total_hosts=self.process_hosts,
+            executions=profile.executions, first_seen=profile.windowed.first_seen,
+            window_hours=profile.windowed.window_hours, companies=profile.companies,
+        )
+
     def is_known_security_tool(self, process_name: str) -> str | None:
         """Return the product name if this image is a *verifiably* recognised tool.
 
@@ -494,6 +728,18 @@ class EnvironmentModel:
         One name, several signers or several hashes, is the signature of impersonation
         -- and it is a fact about the *environment*, visible only because prevalence is
         computed across every host rather than per event.
+
+        ``unknown`` is not a verdict, and is not a conflict
+        ----------------------------------------------------
+        A validly-signed observation contradicted by one whose status is ``unknown`` is
+        not a disagreement: ``unknown`` means the source never evaluated a signature.
+        The Winlogbeat and Elastic/HELK loaders (and the Defender export) set
+        ``signature_status = "unknown"`` on **every** process row, because Sysmon 1
+        carries a version-info ``Company`` string and never an Authenticode verdict. The
+        check used to count ``unknown`` as "not validly signed", so on real Windows
+        telemetry ``identity_conflict("cmd.exe")`` fired everywhere -- a veto that fires
+        on everything carries no information. Only an actual verdict against the
+        signature (``unsigned`` or ``signed_invalid``) beside a valid one conflicts now.
         """
         profile = self.processes.get(process_name.lower())
         if profile is None:
@@ -503,8 +749,9 @@ class EnvironmentModel:
                 f"{process_name} appears under {len(profile.signers)} different signing "
                 f"organisations here ({', '.join(profile.signers)})"
             )
-        unsigned = {s for s in profile.signature_statuses if s != SIG_VALID}
-        if profile.signers and unsigned:
+        statuses = set(profile.signature_statuses)
+        unsigned = statuses & {SIG_UNSIGNED, SIG_INVALID}
+        if profile.signers and SIG_VALID in statuses and unsigned:
             return (
                 f"{process_name} is validly signed by {profile.signers[0]} in some "
                 f"observations and {', '.join(sorted(unsigned))} in others"
@@ -866,6 +1113,7 @@ def build_environment_model(telemetry: Telemetry) -> EnvironmentModel:
 
     destinations = _profile_destinations(network)
     process_profiles = _profile_processes(processes)
+    image_paths = _profile_image_paths(processes)
     # Behaviors are computed once and read here; the environment does not recompute
     # timing. Imported at call time so the module-level dependency graph stays
     # telemetry -> behavior -> environment rather than becoming circular.
@@ -888,6 +1136,9 @@ def build_environment_model(telemetry: Telemetry) -> EnvironmentModel:
         identities=identities,
         destinations=destinations,
         processes=process_profiles,
+        image_paths=image_paths,
+        process_hosts=int(processes["device"].nunique()) if not processes.empty else 0,
+        path_prevalence=image_path_prevalence(processes),
         connection_patterns=patterns,
         platform=platform,
         platform_reason=platform_reason,
@@ -991,6 +1242,36 @@ def _profile_processes(processes: pd.DataFrame) -> dict[str, ProcessProfile]:
             signature_statuses=tuple(sorted({
                 s for s in group.get("signature_status", []) if s
             })),
+        )
+    return profiles
+
+
+def _profile_image_paths(processes: pd.DataFrame) -> dict[str, ImagePathProfile]:
+    """Build a prevalence profile for every recorded image path.
+
+    Uses the same window and recent-slice boundary as :func:`_profile_processes`, so the
+    two views of one image agree on first-seen. Rows without a path are not profiled;
+    they are absent, not an ``other`` path.
+    """
+    from ath.hunting.company import normalise_company
+
+    profiles: dict[str, ImagePathProfile] = {}
+    if processes.empty or "file_path" not in processes.columns:
+        return profiles
+    keys = processes["file_path"].map(image_path_key)
+    keyed = processes.assign(_path_key=keys)[keys != ""]
+    if keyed.empty:
+        return profiles
+    window_start, window_end = processes["timestamp"].min(), processes["timestamp"].max()
+    recent_start = _recent_boundary(window_start, window_end)
+    for key, group in keyed.groupby("_path_key", sort=True):
+        ordered = group.sort_values(["timestamp", "event_id"])
+        profiles[str(key)] = ImagePathProfile(
+            path=str(ordered["file_path"].iloc[0]).strip(),
+            hosts=tuple(sorted({d for d in group["device"] if d})),
+            executions=int(len(group)),
+            companies=tuple(sorted({c for c in map(normalise_company, group.get("signer", [])) if c})),
+            windowed=_windowed(group, window_start, window_end, recent_start),
         )
     return profiles
 

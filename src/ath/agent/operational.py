@@ -16,14 +16,17 @@ from typing import ClassVar
 from uuid import uuid4
 
 from ath.agent.benign_guard import (
+    GUARD_V2_VERSION,
     GUARD_VERSION,
     benign_guard_decision,
+    benign_guard_v2_decision,
     retrieved_event_ids,
     seed_ancestry,
 )
 from ath.agent.claims import ClaimVerifier
 from ath.agent.investigator import RESPONSE_SCHEMA, D1Investigator, InvestigatorConfig
 from ath.agent.llm import LLMClient, LLMResponse, NullLLM
+from ath.agent.no_probe_rule import NO_PROBE_RULE_VERSION, no_probe_decision
 from ath.agent.orchestrator import InvestigationConfig, InvestigationOrchestrator
 from ath.agent.references import (
     CONTEXT_VERSION,
@@ -41,6 +44,13 @@ from ath.agent.references import (
 from ath.agent.state import InvestigationState, InvestigationStatus
 from ath.agent.structured import EvidenceInvestigator, finalise_evidence
 from ath.agent.tools import ToolBox
+from ath.agent.v8 import (
+    CATALOG_DETAILS,
+    REFERENCE_GUIDANCE_VERSION,
+    V8_CATALOG_VERSION,
+    V8Investigator,
+    v8_system_text,
+)
 from ath.correlation.chain import InvestigationCase
 from ath.environment.model import EnvironmentModel
 from ath.hunting.finding import Finding
@@ -143,6 +153,132 @@ class AncestryGuardProfile(ControlPlaneProfile):
         return {**super().to_dict(), "benign_guard": GUARD_VERSION}
 
 
+# -- operational-v8: a ladder of switchable, frozen rungs over one code path -------------
+# Motivated by the forensic replay of holdout-v1-windows (see ath.agent.v8). The cases
+# are seen; every rung is development work and any claim about one needs a fresh holdout.
+
+
+@dataclass(frozen=True)
+class V8Profile(AncestryGuardProfile):
+    """Operational-v8a and the base of the ladder: v7 plus the v8 evidence surface.
+
+    Every rung runs :class:`~ath.agent.v8.V8Investigator`; what differs is only the
+    switches below, ``max_probes`` and ``token_budget``. :meth:`to_dict` declares all of
+    them under ``v8_switches`` (with ``catalog_details``, which no rung changes), so two
+    rungs' ``to_dict`` differ exactly by what one switched on. ``system_prompt_sha256`` is
+    the digest of the text actually sent (:func:`~ath.agent.v8.v8_system_text`), which
+    states the no-probe rule where it is enforced.
+    Switches are class attributes, not fields: a rung is a frozen, named configuration,
+    not something a caller tunes per run.
+    """
+
+    version: ClassVar[str] = "operational-v8a"
+    evidence_surface: ClassVar[bool] = True
+    v8_probes: ClassVar[bool] = False
+    coverage_aware_menu: ClassVar[bool] = False
+    menu_wording: ClassVar[str] = "v7"
+    system_prompt: ClassVar[str] = "v7"
+    guard: ClassVar[str] = GUARD_VERSION
+    no_probe_rule: ClassVar[bool] = False
+    reference_guidance: ClassVar[str | None] = None
+
+    def switches(self) -> dict:
+        switches = {
+            "evidence_surface": self.evidence_surface, "catalog_details": CATALOG_DETAILS,
+            "v8_probes": self.v8_probes,
+            "coverage_aware_menu": self.coverage_aware_menu, "menu_wording": self.menu_wording,
+            "max_probes": self.max_probes, "token_budget": self.token_budget,
+            "system_prompt": self.system_prompt,
+            "system_prompt_sha256": hashlib.sha256(self.system_text().encode()).hexdigest(),
+            "benign_guard": self.guard, "no_probe_rule": NO_PROBE_RULE_VERSION if self.no_probe_rule else None,
+        }
+        # Declared only where it is on: v8a..v8 predate it, and their frozen digests must not move.
+        if self.reference_guidance is not None:
+            switches["reference_guidance"] = self.reference_guidance
+        return switches
+
+    def system_text(self) -> str:
+        """The system prompt this rung sends."""
+        return v8_system_text(self.system_prompt, self.no_probe_rule)
+
+    def to_dict(self) -> dict:
+        return {**super().to_dict(), "benign_guard": self.guard, "v8_switches": self.switches()}
+
+
+@dataclass(frozen=True)
+class V8ProbeProfile(V8Profile):
+    """Operational-v8b: v8a plus parent_activity, image_prevalence, the coverage-aware
+    menu and the v8 menu wording. Two probes, as v7."""
+
+    version: ClassVar[str] = "operational-v8b"
+    v8_probes: ClassVar[bool] = True
+    coverage_aware_menu: ClassVar[bool] = True
+    menu_wording: ClassVar[str] = "v8"
+
+
+@dataclass(frozen=True)
+class V8DepthProfile(V8ProbeProfile):
+    """Operational-v8c, the budget rung: v8b with a third probe and a token budget sized
+    for it -- the two change together.
+
+    v7's 24,000 tokens was sized for two probes (three model calls). A third probe adds a
+    fourth call, and the budget counts every call's prompt and reply: on the seen
+    holdout-v1 bundle a scripted three-probe walk estimates up to ~22k prompt tokens per
+    case at 3 characters per token (system prompts included), ~25k with four full
+    replies -- over 24,000. 32,000 keeps v7's 8,000 per call for four calls.
+    A case that exceeds it is recorded as incomplete with "token budget exhausted",
+    never cut silently.
+    """
+
+    version: ClassVar[str] = "operational-v8c"
+    max_probes: int = 3
+    token_budget: int = 32000
+
+
+@dataclass(frozen=True)
+class V8PromptProfile(V8DepthProfile):
+    """Operational-v8d, the prompt rung: v8c with the v8 system prompt (see ath.agent.v8)."""
+
+    version: ClassVar[str] = "operational-v8d"
+    system_prompt: ClassVar[str] = "v8"
+
+
+@dataclass(frozen=True)
+class OperationalV8Profile(V8PromptProfile):
+    """Operational-v8: v8d with guard v2 (see benign_guard) and the no-probe rule, which
+    its system prompt states in one added sentence (so ``system_prompt_sha256`` moves too)."""
+
+    version: ClassVar[str] = "operational-v8"
+    guard: ClassVar[str] = GUARD_V2_VERSION
+    no_probe_rule: ClassVar[bool] = True
+
+
+V8_LADDER = (V8Profile, V8ProbeProfile, V8DepthProfile, V8PromptProfile, OperationalV8Profile)
+"""The rungs in order; each adds exactly the switches its docstring names."""
+
+
+@dataclass(frozen=True)
+class OperationalV81Profile(OperationalV8Profile):
+    """Operational-v8.1: operational-v8 plus the valid-reference guidance
+    (:data:`~ath.agent.v8.REFERENCE_GUIDANCE_VERSION`).
+
+    Each round's prompt lists the references valid in that round and says that facts
+    shown inside a record's line have no reference of their own; the repair request names
+    the invalid references and lists the valid ones. Validation and fail-closed are v8's:
+    an unknown reference still rejects a reply. Its ``to_dict`` differs from
+    operational-v8's only by ``version`` and ``v8_switches.reference_guidance``.
+    Motivated by the DEV-SEEN ladder run (docs/v8-dev-seen-ladder.md); development work.
+    """
+
+    version: ClassVar[str] = "operational-v8.1"
+    reference_guidance: ClassVar[str | None] = REFERENCE_GUIDANCE_VERSION
+
+
+V8_PROFILES = (*V8_LADDER, OperationalV81Profile)
+"""Every profile :class:`~ath.agent.v8.V8Investigator` runs: the frozen ladder, then the
+rungs added after it was recorded."""
+
+
 class _OperationalLLM:
     """Per-investigation accounting and bounded calls around an existing client."""
 
@@ -234,7 +370,25 @@ def investigate_operational(
     verifier = ClaimVerifier(telemetry)
     model_requested = llm is not None and not isinstance(llm, NullLLM)
     guarded = _OperationalLLM(llm, profile, started) if model_requested else None
-    if guarded is not None:
+    v8 = isinstance(profile, V8Profile)
+    environment_note = ""
+    if v8 and environment is None:
+        # Prevalence needs an environment; build it from the case telemetry and say so.
+        from ath.environment.model import build_environment_model
+        environment = build_environment_model(telemetry)
+        environment_note = "built by the operational layer from the case telemetry (none was supplied)"
+    if guarded is not None and v8:
+        engine = V8Investigator(
+            tools, verifier, llm=guarded,
+            config=InvestigatorConfig(
+                max_steps=profile.max_steps, max_probes=profile.max_probes,
+                max_tokens=profile.max_output_tokens,
+                time_budget_seconds=profile.time_budget_seconds,
+                token_budget=profile.token_budget, reject_unretrieved=True, prompt_contract=True,
+            ),
+            profile=profile, environment=environment,
+        )
+    elif guarded is not None:
         investigator = (AncestryGuardInvestigator if isinstance(profile, AncestryGuardProfile) else
                         ControlPlaneInvestigator if isinstance(profile, ControlPlaneProfile) else
                         StableReferenceInvestigator if isinstance(profile, StableContextProfile) else
@@ -264,7 +418,8 @@ def investigate_operational(
         finalise_evidence(state, telemetry, verifier, profile.tool_max_rows)
         if isinstance(profile, ReferenceProfile):
             state.investigation["evidence_verification"].update({
-                "version": (CONTROL_VERSION if isinstance(profile, ControlPlaneProfile) else
+                "version": (V8_CATALOG_VERSION if v8 else
+                            CONTROL_VERSION if isinstance(profile, ControlPlaneProfile) else
                             STABLE_VERSION if isinstance(profile, StableContextProfile) else
                             CONTEXT_VERSION if isinstance(profile, ContextProfile) else REFERENCE_VERSION),
                 "schema_sha256": hashlib.sha256(json.dumps(
@@ -317,13 +472,29 @@ def investigate_operational(
                 for result in state.results
             ]
         state.plan_log.append("operational result incomplete: " + "; ".join(reasons))
+    no_probe = None
+    if v8 and profile.no_probe_rule:
+        # Before the guard: a verdict on the seed alone is withheld whichever way it went.
+        no_probe = no_probe_decision(
+            original_disposition if model_requested else None,
+            state.investigation.get("probes_run", []), complete=not reasons,
+            engine="d1" if model_requested else "deterministic",
+        )
+        if no_probe["applied"]:
+            state.investigation["final_disposition"] = "abstain"
+            state.investigation["abstained"] = True
+            state.plan_log.append("no-probe rule: " + no_probe["reason"])
     guard = None
     if isinstance(profile, AncestryGuardProfile):
         # Decided on what the run recorded; the same pure function drives the offline replay.
-        guard = benign_guard_decision(
+        decide = (benign_guard_v2_decision if v8 and profile.guard == GUARD_V2_VERSION
+                  else benign_guard_decision)
+        guard = decide(
             original_disposition if model_requested else None,
             seed_ancestry(telemetry, case.event_ids), retrieved_event_ids(state.tool_calls),
             complete=not reasons,
+            **({"telemetry": telemetry, "case": case, "tool_calls": state.tool_calls,
+                "environment": environment} if decide is benign_guard_v2_decision else {}),
         )
         if guard["applied"]:
             state.investigation["final_disposition"] = "abstain"
@@ -341,4 +512,14 @@ def investigate_operational(
     }
     if guard is not None:
         state.investigation["operational"]["benign_guard"] = guard
+    if no_probe is not None:
+        state.investigation["operational"]["no_probe_rule"] = no_probe
+    if v8:
+        state.investigation["operational"]["v8"] = {
+            "switches": profile.switches(),
+            "network_coverage": getattr(engine, "coverage", None) or {
+                "network_rows": int(len(telemetry.network)),
+                "note": "deterministic engine: no probe menu was built"},
+            **({"environment": environment_note} if environment_note else {}),
+        }
     return state

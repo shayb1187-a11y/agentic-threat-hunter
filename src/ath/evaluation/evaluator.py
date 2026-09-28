@@ -94,6 +94,15 @@ RULE_COVERAGE: dict[str, frozenset[str]] = {
     # existing chain, so INC-001's measured numbers stay comparable across the change.
     "ATH-011": frozenset({"2-recovery-inhibition"}),
     "ATH-012": frozenset({"1-defense-impairment"}),
+    # v8. ATH-014 targets the same stage ATH-004 does -- the synthetic intrusion's
+    # comsvcs MiniDump is a credential-store read under both rules. ATH-013 and ATH-015
+    # declare no stage: the synthetic scenario runs no binary from a user-writable path
+    # the estate finds rare and writes no Run key, so there is nothing here for them to
+    # cover, and claiming a stage would be inventing coverage. They are measured on the
+    # real corpora by scripts/rule_fp_report.py instead.
+    "ATH-013": frozenset(),
+    "ATH-014": frozenset({"6-credential-access"}),
+    "ATH-015": frozenset(),
     # Milestone 13. These read ath.schema.EVENT_CONTROL (AWS/Kubernetes control-plane
     # activity), which the synthetic Windows generator this ground truth labels does
     # not produce at all -- there is no stage of *this* dataset for them to declare,

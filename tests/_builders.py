@@ -134,3 +134,31 @@ def failures(user: str, device: str, source_ip: str, count: int, *, start_minute
               failure_reason=reason, when=at(start_minute, i * spacing_seconds))
         for i in range(count)
     ]
+
+
+def estate(hosts: int = 6, *, minute: float = -120) -> list[dict[str, Any]]:
+    """Ordinary background for prevalence-based rules: ``hosts`` workstations
+    (``WS01``...), each with its own user (``user01``...), each running the same
+    handful of system and per-user images.
+
+    Every path here runs on every host, so the environment's median image-path share
+    is 100% -- the baseline a "rare" image is measured against. The per-user sync client
+    sits under each user's own profile, so it also proves prevalence is counted
+    profile-neutrally. Names are invented; nothing is taken from any dataset.
+    """
+    rows: list[dict[str, Any]] = []
+    for i in range(1, hosts + 1):
+        device, user = f"WS{i:02d}", f"user{i:02d}"
+        rows += [
+            proc("explorer.exe", r"C:\Windows\Explorer.EXE", "userinit.exe", device=device,
+                 user=user, path=r"C:\Windows\explorer.exe", signer="Microsoft Corporation",
+                 when=at(minute)),
+            proc("svchost.exe", r"C:\Windows\system32\svchost.exe -k netsvcs", "services.exe",
+                 device=device, user="SYSTEM", signer="Microsoft Corporation", when=at(minute)),
+            proc("SyncClient.exe", "SyncClient.exe /background", "explorer.exe", device=device,
+                 user=user, path=rf"C:\Users\{user}\AppData\Local\ExampleSync\SyncClient.exe",
+                 signer="Example Sync Ltd", when=at(minute + 1)),
+            proc("notepad.exe", "notepad.exe", "explorer.exe", device=device, user=user,
+                 signer="Microsoft Corporation", when=at(minute + 2)),
+        ]
+    return rows

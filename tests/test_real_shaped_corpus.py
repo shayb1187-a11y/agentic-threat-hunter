@@ -100,8 +100,9 @@ def test_dedale_benign_boot_hour_is_silent(dedale_telemetry) -> None:
 
 def test_spliced_credential_dump_fires_through_the_adapter(tmp_path, dedale_sysmon1_template) -> None:
     """Positive control through the real path: a comsvcs MiniDump shaped like a DEDALE
-    record must fire ATH-004 with the spliced event cited, and it must be the only
-    finding: the boot chain beside it, ``lsass.exe`` included, stays silent."""
+    record must fire ATH-004 with the spliced event cited, and ATH-004 and ATH-014 (v8,
+    which reads the same procedure as a credential-store access) must be the only
+    findings: the boot chain beside it, ``lsass.exe`` included, stays silent."""
     src = DEDALE / "client2_2024-12-25_boot.jsonl"
     spliced = _dedale_record(
         dedale_sysmon1_template, name="rundll32.exe", executable=r"C:\Windows\System32\rundll32.exe",
@@ -113,7 +114,9 @@ def test_spliced_credential_dump_fires_through_the_adapter(tmp_path, dedale_sysm
     findings = run_hunt(telemetry).findings
     dump = [f for f in findings if f.rule_id == "ATH-004" and "comsvcs.dll MiniDump" in f.metadata.get("indicators", ())]
     assert len(dump) == 1
-    assert findings == dump
+    store = [f for f in findings if f.rule_id == "ATH-014"]
+    assert len(store) == 1 and store[0].event_ids == dump[0].event_ids
+    assert sorted(findings, key=lambda f: f.rule_id) == dump + store
     cited = telemetry.processes[telemetry.processes["event_id"].isin(dump[0].event_ids)]
     assert (cited["process_name"] == "rundll32.exe").all()
 

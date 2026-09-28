@@ -47,6 +47,7 @@ def render_markdown(report: Report) -> str:
     sections = [
         _header(report),
         _verdict(report),
+        _operational(report),
         _investigation_tree(report),
         _reasoning_summary(report),
         _executive_summary(report),
@@ -135,8 +136,19 @@ def _verdict(report: Report) -> str:
             "**Supporting event ids:** none -- no final disposition was reached, so "
             "nothing is cited in support of one."
         )
+    for note in verdict.notes:
+        lines.append(f"**Note:** {_one_line(note)}  ")
     lines.extend(["", f"*{NO_CONFIDENCE_NOTE}*"])
     return "\n".join(lines)
+
+
+def _operational(report: Report) -> str:
+    """How the run executed -- always rendered, "not recorded" where the run did not say."""
+    if report.operational is None:
+        return ""
+    return "\n".join(["## Operational", ""] + [
+        f"**{label}:** {_one_line(value)}  " for label, value in report.operational.rows()
+    ]).rstrip()
 
 
 def _investigation_tree(report: Report) -> str:
@@ -149,6 +161,7 @@ def _investigation_tree(report: Report) -> str:
     lines = [
         f"Initial alert: {_one_line(tree.alert_title)}",
         f"  rules {', '.join(tree.rule_ids)}; {len(seed)} seed event(s): {seed_text}",
+        *(f"    {_one_line(line)}" for line in tree.seed_process_images),
         "  ↓",
         f"ATH investigation (engine {tree.engine})",
     ]
@@ -178,6 +191,8 @@ def _investigation_tree(report: Report) -> str:
                 f"  {rail}   new events: {step.new_event_count} retrieved"
                 + (f"; shown: {ids}" if ids else "") + (f" +{more} more" if more > 0 else "")
             )
+        for line in step.process_images:
+            lines.append(f"  {rail}     {_one_line(line)}")
     if tree.stop_reason:
         lines.append(f"  stopped: {_one_line(tree.stop_reason)}")
     verdict = report.verdict.disposition if report.verdict else "not derived"
@@ -364,13 +379,33 @@ def _evidence_appendix(report: Report) -> str:
         f"All {len(report.evidence_appendix)} telemetry events underlying this report, "
         "chronologically. Every claim above cites specific event ids from this list.",
         "",
-        "| Event ID | Time | Device | User | Summary |",
-        "| --- | --- | --- | --- | --- |",
     ]
+    # The image column appears only when some process row records an image or company,
+    # so a report with none renders exactly as before.
+    images = any(e.image or e.company for e in report.evidence_appendix)
+    if images:
+        lines += ["| Event ID | Time | Device | User | Summary | Image (path class; company) |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+    else:
+        lines += ["| Event ID | Time | Device | User | Summary |", "| --- | --- | --- | --- | --- |"]
     for entry in report.evidence_appendix:
         summary = entry.summary.replace("|", r"\|")
-        lines.append(
-            f"| `{entry.event_id}` | {entry.timestamp.strftime('%H:%M:%S')} | "
-            f"{entry.device} | {entry.user} | {summary} |"
-        )
+        row = (f"| `{entry.event_id}` | {entry.timestamp.strftime('%H:%M:%S')} | "
+               f"{entry.device} | {entry.user} | {summary} |")
+        if images:
+            row += f" {_cell(_image_text(entry))} |"
+        lines.append(row)
     return "\n".join(lines)
+
+
+def _image_text(entry) -> str:
+    if not (entry.image or entry.company):
+        return ""
+    parts = [f"{entry.image} ({entry.path_class or 'unclassified'})" if entry.image else "image not recorded"]
+    if entry.company:
+        parts.append(f"company '{entry.company}' (version-info text, not a signature)")
+    return "; ".join(parts)
+
+
+def _cell(text: str) -> str:
+    return _one_line(text).replace("|", r"\|")

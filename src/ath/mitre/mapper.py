@@ -135,6 +135,33 @@ def _staged_locally(f: Finding) -> bool:
     return bool(_meta(f, "staging_destination"))
 
 
+def _launched_by_shell(f: Finding) -> bool:
+    return bool(_meta(f, "launched_by_shell"))
+
+
+def _system_name_lookalike(f: Finding) -> bool:
+    return bool(_meta(f, "lookalike_of"))
+
+
+def _procedure_in(*names: str) -> Gate:
+    return lambda f: bool(set(_meta(f, "procedures", []) or []) & set(names))
+
+
+def _store_in(*stores: str) -> Gate:
+    return lambda f: bool(set(_meta(f, "credential_stores", []) or []) & set(stores))
+
+
+def _no_windows_sub_technique(f: Finding) -> bool:
+    """Only the stores no Windows sub-technique names: a Samba passdb, or the SYSTEM
+    hive (boot key) saved on its own."""
+    stores = set(_meta(f, "credential_stores", []) or [])
+    return bool(stores) and stores <= {"samba_passdb", "boot_key"}
+
+
+def _mechanism(name: str) -> Gate:
+    return lambda f: name in (_meta(f, "mechanisms", []) or [])
+
+
 # --------------------------------------------------------------------------------------
 # The mapping table
 # --------------------------------------------------------------------------------------
@@ -323,6 +350,65 @@ MAPPING_RULES: tuple[MappingRule, ...] = (
         "scanning exclusion added. Reported at the parent technique because the "
         "sub-techniques describe log tampering specifically, which is not what this "
         "evidence shows.",
+    ),
+
+    # -- ATH-013 : rare user-writable image (v8) -------------------------------------
+    # Both mappings are gated; with neither gate passing, a rare binary in AppData maps
+    # to nothing, because "rare and user-writable" is not by itself any technique.
+    MappingRule(
+        "ATH-013", "T1204.002", Confidence.MEDIUM,
+        "The image was started by explorer.exe -- a user opened it -- from a user-writable "
+        "path the rest of the estate does not run. Consistent with a user executing a "
+        "delivered file; the file's delivery and maliciousness were not observed.",
+        gate=_launched_by_shell,
+    ),
+    MappingRule(
+        "ATH-013", "T1036.005", Confidence.MEDIUM,
+        "The image carries a Windows system binary's name, or one within a small edit "
+        "distance of it, while running from a user-writable path where that binary never "
+        "lives. MEDIUM because a short name can be close to a system name by accident.",
+        gate=_system_name_lookalike,
+    ),
+    # -- ATH-014 : credential store access (v8) --------------------------------------
+    MappingRule(
+        "ATH-014", "T1003.001", Confidence.HIGH,
+        "LSASS process memory was dumped with comsvcs.dll MiniDump or procdump.",
+        gate=_store_in("lsass"),
+    ),
+    MappingRule(
+        "ATH-014", "T1003.002", Confidence.HIGH,
+        "The SAM hive was saved with reg.exe, which is this sub-technique's defining "
+        "procedure.",
+        gate=_store_in("sam"),
+    ),
+    MappingRule(
+        "ATH-014", "T1003.004", Confidence.HIGH,
+        "The SECURITY hive, which holds the LSA secrets, was saved with reg.exe.",
+        gate=_store_in("lsa_secrets"),
+    ),
+    MappingRule(
+        "ATH-014", "T1003.003", Confidence.HIGH,
+        "NTDS.dit was copied via ntdsutil IFM, esentutl, or out of a volume shadow copy.",
+        gate=_store_in("ntds", "shadow_copy"),
+    ),
+    MappingRule(
+        "ATH-014", "T1003", Confidence.MEDIUM,
+        "Credential material was read from a store no Windows sub-technique names -- a "
+        "Samba passdb listed with NT hashes, or the SYSTEM hive (boot key) saved alone -- "
+        "so the parent technique is reported rather than a sub-technique it is not.",
+        gate=_no_windows_sub_technique,
+    ),
+    # -- ATH-015 : autorun persistence (v8) ------------------------------------------
+    MappingRule(
+        "ATH-015", "T1547.001", Confidence.HIGH,
+        "A value under CurrentVersion\Run or RunOnce was added or deleted with reg.exe.",
+        gate=_mechanism("registry_run_key"),
+    ),
+    MappingRule(
+        "ATH-015", "T1053.005", Confidence.HIGH,
+        "A scheduled task was created whose action runs an executable from a "
+        "user-writable path.",
+        gate=_mechanism("scheduled_task"),
     ),
 
     # -- AWS-001 : IAM policy grant then access-key creation (Milestone 13) ---------

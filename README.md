@@ -114,7 +114,7 @@ flowchart LR
 
 - **One telemetry contract.** Source adapters normalize events into a shared schema;
   detection and investigation use the same downstream pipeline.
-- **Deterministic detection first.** 20 detection rules have KQL counterparts,
+- **Deterministic detection first.** 23 detection rules have KQL counterparts,
   evidence-gated ATT&CK mappings, and structural correlation.
 - **Controlled model access.** Optional investigators use read-only evidence tools
   with budgets and explicit incomplete outcomes. Models cannot author `FACT` claims.
@@ -152,10 +152,11 @@ for the detailed source map.
 
 | Evaluation | Observed result | Scope |
 | --- | --- | --- |
-| Shipped synthetic demo | 1,118 events; 15 findings: 13 true positives, 2 false positives. Stage coverage: **12/12**. | Deliberately constructed labelled scenarios; not a production detection-rate estimate |
+| Shipped synthetic demo | 1,118 events; 16 findings: 14 true positives, 2 false positives. Stage coverage: **12/12**. | Deliberately constructed labelled scenarios; not a production detection-rate estimate |
 | External CloudTrail corpus (M18) | Management-record representation improved from 2/2,349 to 2,349/2,349 | Schema coverage for that corpus; not attack-detection accuracy |
 | Frozen agent comparison (M19) | 22 cases from 8 corpora; on 21/22, the specialist crew differed from the deterministic arm in synthesis alone | Evidence of limited incremental value under those settings |
 | **Pre-registered holdout, qwen3.5:9b vs deterministic** | **Not demonstrated.** On 12 fresh real Windows cases, the model called 0/6 attacks correctly and cleared 3 of them as benign; it called 5/6 benign cases correctly. The deterministic arm abstained on all 18 cases. | Rules sealed before any model call; 6 attacks from one DEDALE campaign; Kubernetes attack discrimination not evaluated. [Pre-registration](docs/holdout-v1-windows-preregistration.md) · [results](docs/holdout-v1-windows-results.md) |
+| Dev re-run, operational-v8 (DEV-SEEN) | DEV-SEEN, not a result: a re-run on the same (seen) cases with operational-v8 gave 9/12 correct, 6/6 attacks caught, 0 unsafe clears, 3/6 benign; see [docs/v8-dev-seen-ladder.md](docs/v8-dev-seen-ladder.md). | The 12 cases were seen and used to design v8; only holdout-v2 can measure it |
 
 The [synthetic evaluation](docs/project-reference.md#detector-evaluation),
 [M18 report](docs/m18-representation-and-cloud-detection-report.md), and
@@ -173,7 +174,7 @@ holdout was built to avoid exactly that.
 | Durable investigation jobs | Implemented: in-memory and PostgreSQL stores |
 | Operational profiles v3–v6 (reference catalogs, control-plane probes) | Implemented; frozen |
 | Real-case evaluation, pre-registered holdout, HTML investigation reports | Implemented; first holdout: model not demonstrated |
-| Operational-v7 benign guard (no benign call without the process's ancestry) | In progress; to be measured on a fresh holdout |
+| Operational-v7/v8 (v7 benign guard; v8 evidence surface, sibling and prevalence probes, guard v2) | v8 implemented; dev evidence only ([DEV-SEEN ladder](docs/v8-dev-seen-ladder.md)); holdout-v2 measurement pending |
 | Fresh Windows attack data for holdout-v2 | Planned |
 | M19b cross-domain benchmark | Remaining frozen model runs blocked on API credit |
 | M20 benign AWS study | Planned; tooling written, study not run |

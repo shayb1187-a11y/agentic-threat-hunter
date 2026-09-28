@@ -29,7 +29,7 @@ unsupported typed predicates; it does not prove arbitrary model prose is correct
 | Area | Implemented capabilities |
 | --- | --- |
 | **Telemetry** | Canonical-schema ingestion for synthetic telemetry, Microsoft Defender-style exports, Winlogbeat/ECS, AWS CloudTrail, and Kubernetes audit logs; source provenance and normalization diagnostics |
-| **Detection & correlation** | **20 deterministic rules** with KQL counterparts, evidence-gated MITRE ATT&CK mappings, and structural attack-chain correlation |
+| **Detection & correlation** | **23 deterministic rules** with KQL counterparts, evidence-gated MITRE ATT&CK mappings, and structural attack-chain correlation |
 | **Agentic investigation** | Read-only evidence tools; capability-gated endpoint, identity, network, ATT&CK, and control-plane specialists; optional LLM planning and synthesis |
 | **Trust & observability** | Verified event references, `FACT` / `INFERENCE` / `HYPOTHESIS` claim types, bounded investigation profiles, telemetry-visibility and coverage reporting |
 | **Persistence** | Optional PostgreSQL jobs, leases, retries, attempt history and report revisions; new jobs use operational-v2 |
@@ -43,7 +43,7 @@ PostgreSQL (optional durable jobs) · LangGraph (optional runtime) · LLM integr
 
 | Evaluation | Result | What it establishes |
 | --- | --- | --- |
-| **Labelled synthetic demo** | **1,118 events; 15 findings (13 true positives, 2 false positives); 12/12 labelled attack stages covered** | Performance on the shipped, deliberately constructed scenarios — **not** a production detection-rate estimate |
+| **Labelled synthetic demo** | **1,118 events; 16 findings (14 true positives, 2 false positives); 12/12 labelled attack stages covered** | Performance on the shipped, deliberately constructed scenarios — **not** a production detection-rate estimate |
 | **External CloudTrail attack corpus (M18)** | **2/2,349 → 2,349/2,349 management records representable** after a canonical-schema change | Ingestion/representation coverage for that corpus, **not** attack-detection accuracy |
 | **Frozen agent ablation (M19)** | **22 cases from 8 corpora**; on **21/22**, the specialist-crew arm differed from the deterministic arm in synthesis alone | A measured architecture comparison; **not** proof that adding agents improves investigation quality |
 
@@ -167,7 +167,7 @@ python main.py stats               # summarise it
 python main.py peek --device PC01  # walk a host's timeline
 
 python main.py rules -v            # list detections + their false positives
-python main.py hunt                # run all 20 detections
+python main.py hunt                # run all 23 detections
 python main.py hunt --rule ATH-002 # run one rule
 python main.py hunt --summary      # compact table
 python main.py hunt --triage       # ...with benign/malicious disposition per finding
@@ -241,7 +241,7 @@ agentic-threat-hunter/
 │   │   ├── k8s_audit_source.py  # Kubernetes audit log: RBAC grants + pod exec
 │   │   ├── normalize.py #    shared coerce_and_validate() -- one funnel, every source
 │   │   └── loader.py    #    reads canonical CSVs; merge_telemetry() combines sources
-│   ├── hunting/         # ✅ 20 detection rules, Finding model, hunt engine
+│   ├── hunting/         # ✅ 23 detection rules, Finding model, hunt engine
 │   │   ├── finding.py   #    Finding / Evidence / Severity
 │   │   ├── base.py      #    Detector ABC, HuntConfig thresholds, registry
 │   │   ├── indicators.py#    shared helpers (b64 decode, IP classification)
@@ -290,7 +290,7 @@ agentic-threat-hunter/
 │       ├── channels.py  #    TelemetryChannel: available / partial / absent, measured
 │       ├── model.py     #    EnvironmentModel: hosts, identities, controls, unknowns
 │       └── coverage.py  #    detectable / undetected / unverifiable / unobservable
-├── queries/             # ✅ 20 KQL files (one per rule) + a KQL primer (README.md)
+├── queries/             # ✅ 23 KQL files (one per rule) + a KQL primer (README.md)
 ├── docs/                # data dictionary, detection-engineering walkthrough, and the
 │                        #   milestone reports M14-M20 (see the roadmap for links)
 ├── data/external/       # MANIFEST.json + fetch index only; corpora are fetched, never committed
@@ -504,7 +504,7 @@ computed for it; hunt/chains/investigate/report all work normally without this f
 
 ## Detections
 
-Twenty deterministic rules, in three families by telemetry source. Each declares the
+23 deterministic rules, in three families by telemetry source. Each declares the
 telemetry fields it depends on and its known false positives **as code**, so those
 caveats travel with every finding and cannot be dropped by the time a report is written.
 
@@ -522,6 +522,9 @@ caveats travel with every finding and cannot be dropped by the time a report is 
 | ATH-010 | Sequence of ≥2 discovery commands from one parent process | MEDIUM | T1033 / T1069.002 / T1482 |
 | ATH-011 | Windows recovery mechanisms destroyed (shadow copies, backup catalogues, boot-time recovery) | HIGH→CRITICAL | T1490 |
 | ATH-012 | Security product disabled or reconfigured | HIGH→CRITICAL | T1685 |
+| ATH-013 | Executable run from a user-writable path that is rare in this environment (relative to the median image path) | LOW/MED/HIGH | T1204.002 / T1036.005 |
+| ATH-014 | Credential material access from a command line (SAM/SECURITY/SYSTEM hive save, NTDS.dit copy, LSASS dump, Samba NT-hash listing) | HIGH→CRITICAL | T1003 / .001 / .002 / .003 / .004 |
+| ATH-015 | Autorun persistence change via command line (reg.exe on Run/RunOnce, schtasks from a user-writable path) | MED→HIGH | T1547.001 / T1053.005 |
 | AWS-001 | IAM policy grant followed by access-key creation for the same identity | HIGH | T1098.003 / T1098.001 |
 | AWS-002 | CloudTrail logging disabled or trail deleted | CRITICAL | T1685 |
 | AWS-003 | Cloud service discovery burst (read-class breadth across services) | MEDIUM | T1526 / T1580 |
@@ -539,6 +542,19 @@ control-plane behaviour rules that never enumerate an API name
 Windows dataset the eight cloud rules are `not_eligible` -- their tables are empty, and
 `python main.py visibility` says so rather than counting their silence as coverage.
 
+`ATH-013..015` (v8) were added after the holdout-v1 Windows cases showed the pipeline
+raising nothing on an attack whose steps no rule read. `ATH-013`'s rarity is relative:
+an image path fires when it ran on fewer than half as many hosts as the environment's
+median image path (`HuntConfig.rare_image_median_ratio`), counted with the user-profile
+segment neutralised, and it is silent where there is only one host to compare. Its
+declared per-user publishers (OneDrive/Teams/VS Code, Zoom, browser updaters,
+Sysinternals) lower severity to LOW and are never suppressed; a system-binary look-alike
+(edit distance <= 2, <= 1 for five-letter names) is HIGH. `ATH-014` and `ATH-015` read
+command lines only: in-process credential dumping and registry writes through the API
+(Sysmon 12/13, unmapped) are invisible to them. `scripts/rule_fp_report.py` prices all
+three on the synthetic data, an invented look-alike corpus, the benign DEDALE days and
+the holdout-v1 slices.
+
 Every rule has a matching `.kql` file in [`queries/`](../queries/). Endpoint examples use
 Defender tables, AWS examples use `AWSCloudTrail`, and Kubernetes examples assume a
 custom `KubeAuditLogs` table. These are documented counterparts, not tested guarantees
@@ -552,14 +568,16 @@ file, and there are exactly as many `.kql` files as registered rules.
 
 ```
 $ python main.py hunt --summary
-Rules run  : 20    Findings : 15
-Severity   : CRITICAL=4  HIGH=6  MEDIUM=4  LOW=1
+Rules run  : 23    Findings : 16
+Severity   : CRITICAL=4  HIGH=7  MEDIUM=4  LOW=1
 ```
 
-15 findings from 1,118 events: **13 true positives** covering both labelled attack
+16 findings from 1,118 events: **14 true positives** covering both labelled attack
 scenarios end to end -- all 12 labelled attack stages, 10 from the PC01 intrusion and
 2 from the ransomware-preparation session on PC03 -- and **2 known false positives** on
 the benign IT-automation look-alike, both correctly graded below the real activity.
+`ATH-014` is the fourteenth true positive: it reads the intrusion's `comsvcs.dll
+MiniDump` as a credential-store access, on the same event `ATH-004` cites.
 
 ### Design choices worth explaining
 
@@ -645,6 +663,15 @@ performing T1027.010 and is not an attacker. Every mapping therefore carries a
 | ATH-010 | T1482 Domain Trust Discovery | Discovery | nltest matched |
 | ATH-011 | T1490 Inhibit System Recovery | Impact | always |
 | ATH-012 | T1685 Disable or Modify Tools | Defense Impairment | always (parent technique: the sub-techniques are all log-specific, and what was observed is a product being disabled) |
+| ATH-013 | T1204.002 Malicious File | Execution | launched by explorer.exe (a user opened it) |
+| ATH-013 | T1036.005 Match Legitimate Resource Name or Location | Stealth | the name is a system binary's, or within the look-alike distance of one |
+| ATH-014 | T1003.001 LSASS Memory | Credential Access | comsvcs MiniDump or procdump against LSASS |
+| ATH-014 | T1003.002 Security Account Manager | Credential Access | the SAM hive was saved |
+| ATH-014 | T1003.004 LSA Secrets | Credential Access | the SECURITY hive was saved |
+| ATH-014 | T1003.003 NTDS | Credential Access | NTDS.dit copied (ntdsutil IFM, esentutl, shadow copy) |
+| ATH-014 | T1003 OS Credential Dumping | Credential Access | only a Samba passdb or a SYSTEM hive alone -- stores no Windows sub-technique names |
+| ATH-015 | T1547.001 Registry Run Keys / Startup Folder | Persistence | reg.exe add/delete on Run/RunOnce |
+| ATH-015 | T1053.005 Scheduled Task | Persistence | schtasks /create with a user-writable action |
 | AWS-001 | T1098.003 Additional Cloud Roles | Persistence / Privilege Escalation | always (the grant) |
 | AWS-001 | T1098.001 Additional Cloud Credentials | Persistence / Privilege Escalation | always (the key) |
 | AWS-002 | T1685 Disable or Modify Tools | Defense Impairment | always (parent technique) |
@@ -699,9 +726,12 @@ ATH-009      1   0   0       1.00     1.00   1.00
 ATH-010      1   0   0       1.00     1.00   1.00
 ATH-011      1   0   0       1.00     1.00   1.00
 ATH-012      1   0   0       1.00     1.00   1.00
+ATH-013      0   0   0       1.00     1.00   1.00
+ATH-014      1   0   0       1.00     1.00   1.00
+ATH-015      0   0   0       1.00     1.00   1.00
 AWS-001      0   0   0       1.00     1.00   1.00
 ...          (AWS-002..006, K8S-001..002: 0 findings, 0 declared stages -- vacuous)
-OVERALL     13   2           0.87
+OVERALL     14   2           0.88
 
 Attack-stage coverage: 12/12 (100%)
 ```
@@ -1703,11 +1733,9 @@ remedies:
 ```
 $ python main.py visibility
 
-detectable 13  |  observable but undetected 3  |  unverifiable 0  |  unobservable 12
+detectable 15  |  observable but undetected 2  |  unverifiable 0  |  unobservable 12
 
--- OBSERVABLE BUT UNDETECTED -- the data is already here; write a rule (3) --
-  T1053.005   Scheduled Task  [Persistence]
-      schtasks.exe invocations are visible in command lines; no rule reads them.
+-- OBSERVABLE BUT UNDETECTED -- the data is already here; write a rule (2) --
   T1136.001   Create Account: Local Account  [Persistence]
       `net user /add` is command-line visible.
   T1041       Exfiltration Over C2 Channel  [Exfiltration]
@@ -1727,6 +1755,10 @@ detectable 13  |  observable but undetected 3  |  unverifiable 0  |  unobservabl
 
 `T1490 Inhibit System Recovery` used to sit in the "observable but undetected" list;
 `ATH-011` (Milestone 12) moved it to detectable, which is the list working as intended.
+`T1053.005 Scheduled Task` followed in v8 (`ATH-015`), and `T1547.001` was split in two:
+its `reg.exe` variant is command-line visible and now detectable, while
+`T1547.001-registry` -- a Run value written through the API -- stays unobservable, because
+registry events (Sysmon 12/13) map to no canonical table.
 
 The watchlist is deliberately **broader than the ATT&CK catalogue**. `ath.mitre.attack`
 holds only techniques this project can evidence, so an `AttackMapping` can never name
@@ -2035,7 +2067,7 @@ These constraints define the scope of the implementation and its measured result
   In a real estate they would need weeks of history and explicit handling for newly
   onboarded software, which starts rare and looks suspicious for exactly that reason.
 - **Benign signals are hand-written gates, like the ATT&CK mappings.** They cover the
-  metadata this project's twenty rules happen to emit. A new rule emitting different
+  metadata this project's 23 rules happen to emit. A new rule emitting different
   metadata gets `needs_review` by default — safe, but it means coverage of the benign
   side grows manually rather than automatically.
 - **`is_known_security_tool` reads a hardcoded product list.** `CcmExec.exe` is

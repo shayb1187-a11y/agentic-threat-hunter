@@ -153,6 +153,10 @@ FIELD_TO_CHANNEL: dict[str, TelemetryChannel] = {
     # gap in identity, not evidence that process execution was not observed.
     "process_guid": TelemetryChannel.PROCESS_EXECUTION,
     "parent_process_guid": TelemetryChannel.PROCESS_LINEAGE,
+    # What the executed image says about who made it (a signer, or on Sysmon the
+    # version-info Company). A property of the process-execution observation, like
+    # `file_path`; ATH-013 reads it to lower severity for declared per-user publishers.
+    "signer": TelemetryChannel.PROCESS_EXECUTION,
     "remote_ip": TelemetryChannel.NETWORK_FLOW,
     "remote_port": TelemetryChannel.NETWORK_FLOW,
     "protocol": TelemetryChannel.NETWORK_FLOW,
@@ -258,12 +262,24 @@ TECHNIQUE_WATCHLIST: tuple[WatchlistEntry, ...] = (
         (_C.PROCESS_EXECUTION, _C.PROCESS_LINEAGE),
     ),
 
-    # -- observable here, but no rule exists ---------------------------------------
     WatchlistEntry(
         "T1053.005", "Scheduled Task", Tactic.PERSISTENCE,
         (_C.PROCESS_COMMAND_LINE,),
-        note="schtasks.exe invocations are visible in command lines; no rule reads them.",
+        note=(
+            "schtasks.exe invocations are visible in command lines. ATH-015 reads only "
+            "task creations whose action runs from a user-writable path."
+        ),
     ),
+    WatchlistEntry(
+        "T1547.001", "Registry Run Keys / Startup Folder", Tactic.PERSISTENCE,
+        (_C.PROCESS_COMMAND_LINE,),
+        note=(
+            "The reg.exe variant only (ATH-015). API writes to the same keys are the "
+            "separate T1547.001-registry entry below, and are unobservable here."
+        ),
+    ),
+
+    # -- observable here, but no rule exists ---------------------------------------
     WatchlistEntry(
         "T1490", "Inhibit System Recovery", Tactic.IMPACT,
         (_C.PROCESS_COMMAND_LINE,),
@@ -312,9 +328,14 @@ TECHNIQUE_WATCHLIST: tuple[WatchlistEntry, ...] = (
         ),
     ),
     WatchlistEntry(
-        "T1547.001", "Registry Run Keys / Startup Folder", Tactic.PERSISTENCE,
+        "T1547.001-registry", "Registry Run Keys / Startup Folder (registry writes)",
+        Tactic.PERSISTENCE,
         (_C.REGISTRY,),
-        note="The most common Windows persistence mechanism, entirely invisible here.",
+        note=(
+            "The most common Windows persistence mechanism. Only its reg.exe variant is "
+            "visible (ATH-015, via command lines); a Run value written through the API "
+            "needs registry events (Sysmon 12/13), which map to no canonical table."
+        ),
     ),
     WatchlistEntry(
         # Moved to Defense Impairment in v19 -- present in the TA0112 listing, absent

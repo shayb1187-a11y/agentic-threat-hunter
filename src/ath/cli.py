@@ -37,6 +37,7 @@ from ath.agent import (
     build_llm,
 )
 from ath.agent.operational import (
+    V8_PROFILES,
     AncestryGuardProfile,
     ContextProfile,
     ControlPlaneProfile,
@@ -111,7 +112,7 @@ logger = get_logger(__name__)
 _OPERATIONAL_PROFILES = {
     profile.version: profile for profile in (
         OperationalProfile, EvidenceProfile, ReferenceProfile, ContextProfile,
-        StableContextProfile, ControlPlaneProfile, AncestryGuardProfile)
+        StableContextProfile, ControlPlaneProfile, AncestryGuardProfile, *V8_PROFILES)
 }
 """Every operational profile ``investigate --profile`` accepts, by version."""
 
@@ -1810,8 +1811,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile", choices=("legacy", *_OPERATIONAL_PROFILES), default="legacy",
         help="operational-v1 enables safeguards; operational-v2 also checks typed evidence assertions; "
              "v3-v6 add checked observation references, context, stable references and control-plane "
-             "evidence; operational-v7 adds a benign guard that needs the seed process's ancestry "
-             "(see ath.agent.operational).",
+             "evidence; operational-v7 adds a benign guard that needs the seed process's ancestry; "
+             "operational-v8a..v8d and operational-v8 are the v8 ladder: image-path evidence, sibling "
+             "and prevalence probes, a coverage-aware menu, three probes, the v8 prompt, and the "
+             "no-probe rule; operational-v8.1 is v8 plus a valid-reference list in every round and in "
+             "the repair request (see ath.agent.operational).",
     )
     p_inv.add_argument(
         "--no-llm", action="store_true",
@@ -2039,8 +2043,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_flow_run.add_argument("--window-end", help="ISO timestamp with timezone (inclusive).")
     p_flow_run.add_argument("--device", action="append", help="Keep only this device. Repeatable.")
     p_flow_run.add_argument("--engine", choices=("deterministic", "d1"), default="deterministic")
-    p_flow_run.add_argument("--profile", choices=("operational-v2", "operational-v3", "operational-v4",
-                                                  "operational-v5", "operational-v6", "operational-v7"),
+    p_flow_run.add_argument("--profile", choices=tuple(v for v in _OPERATIONAL_PROFILES if v != "operational-v1"),
                             default="operational-v5")
     p_flow_run.add_argument("--model", default="qwen3.5:9b", help="Ollama model tag (d1 only).")
     p_flow_run.add_argument("--batch", type=Path, help="A real-cases spec (real-cases-v1) to run as a batch.")

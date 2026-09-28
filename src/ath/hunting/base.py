@@ -126,6 +126,44 @@ class HuntConfig:
     >= 5 or >= 10. 5 is the smallest value flaws.cloud never reaches -- exactly one above
     its observed maximum."""
 
+    # --- ATH-013 rare image in a user-writable path ---
+    rare_image_median_ratio: float = 0.5
+    """ATH-013: an image path is *rare* when the share of process-reporting hosts that
+    ran it is below this multiple of the environment's median path share -- 0.5 reads
+    "on fewer than half as many hosts as the typical binary here".
+
+    Relative by construction -- never a host count -- so it means the same thing on a
+    six-host lab and a thirty-host estate.
+
+    Why 0.5 and not the literal "below the median" (1.0), measured with
+    ``scripts/rule_fp_report.py`` on the benign DEDALE days: on a 30-host estate the
+    median path runs everywhere (share 0.93-1.0), so at 1.0 anything missing from even
+    one or two hosts is "rare". That fired 30 findings on D01 (two OneDrive updater paths
+    on 6 and 24 hosts) and 28 on D10 (OneDrive's SharePoint helper on 28 of 30). At 0.5:
+    6 on D01 (the standalone updater on 6 of 30, graded LOW), 0 on D10, while every
+    ATH-013 finding on the six APT days is still the implant (svcmon.exe on 1-2 hosts,
+    scvhost.exe on 1). The APT days and the benign days are SEEN data; this is
+    development tuning, not a held-out result."""
+
+    lookalike_max_distance: int = 2
+    """ATH-013: the most edits at which an image name is still read as imitating a Windows
+    system binary name. Below this cap the allowance scales with the system name's length,
+    one edit per four characters and at least one (see
+    ``ath.hunting.rules.image_rules.allowed_distance``)."""
+
+    # --- ATH-014 credential material access ---
+    shadow_copy_follow_window: timedelta = timedelta(minutes=60)
+    """ATH-014: how long after ``vssadmin create shadow`` a copy of a credential store
+    still counts as the same procedure. An hour covers an operator working by hand; the
+    pair is what is detected, never the shadow copy alone (backup software creates those
+    constantly)."""
+
+    hive_save_pair_window: timedelta = timedelta(minutes=60)
+    """ATH-014: how far apart a SYSTEM-hive save and a SAM or SECURITY save on one host may
+    be and still read as one dump (the boot key plus what it decrypts). Outside it, a
+    SYSTEM save alone is graded MEDIUM. The same hour as ``shadow_copy_follow_window``, for
+    the same reason -- an operator working by hand -- and not fitted to any case."""
+
 
 # Process names treated as script interpreters / LOLBins capable of executing
 # attacker-supplied code. Lower-cased for case-insensitive comparison.
@@ -148,6 +186,23 @@ OFFICE_APPLICATIONS: frozenset[str] = frozenset(
         "msaccess.exe", "onenote.exe", "visio.exe", "mspub.exe",
         "soffice.exe", "soffice.bin",
     }
+)
+
+
+# The registry as it stood before v8 added ATH-013, ATH-014 and ATH-015. Experiments
+# frozen before v8 (the auth-execution pilot, the M19 ablation's arm A) were measured
+# against exactly this set, and a result is only reproducible against the rule set that
+# produced it: v8's ATH-014 fires on the synthetic intrusion's comsvcs MiniDump and on
+# the pilot's `reg save HKLM\SAM` follow-up, which changes those experiments' cases.
+# Named here once, so every frozen consumer pins the same tuple: the pilot
+# (auth_execution.PILOT_RULE_IDS), scripts/m19_ablation.py's _pipeline (and the M19b
+# scripts that reuse it), and real-case bundles that predate a recorded ``rule_ids``
+# (real_cases.BUNDLE_RULE_IDS_DEFAULT); newer bundles record the rules they were built with.
+RULE_IDS_BEFORE_V8: tuple[str, ...] = (
+    "ATH-001", "ATH-002", "ATH-003", "ATH-004", "ATH-005", "ATH-006", "ATH-007",
+    "ATH-008", "ATH-009", "ATH-010", "ATH-011", "ATH-012",
+    "AWS-001", "AWS-002", "AWS-003", "AWS-004", "AWS-005", "AWS-006",
+    "K8S-001", "K8S-002",
 )
 
 

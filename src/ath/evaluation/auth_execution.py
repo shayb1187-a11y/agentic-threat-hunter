@@ -27,6 +27,8 @@ from ath.agent.evidence import AssertionKind, EvidenceAssertion
 from ath.agent.llm import ScriptedLLM
 from ath.agent.ollama_llm import OllamaLLM
 from ath.agent.operational import (
+    V8_LADDER,
+    V8_PROFILES,
     AncestryGuardProfile,
     ContextProfile,
     ControlPlaneProfile,
@@ -49,6 +51,7 @@ from ath.evaluation.ablation.local import (
 from ath.evaluation.ablation.manifest import telemetry_digest
 from ath.experiments.identity import sha256_json
 from ath.hunting import run_hunt
+from ath.hunting.base import RULE_IDS_BEFORE_V8
 from ath.reporting import build_report, render_markdown
 from ath.reporting.html import render_html
 from ath.schema import EVENT_CONTROL, EVENT_LOGON, EVENT_NETWORK, EVENT_PROCESS, TABLE_COLUMNS
@@ -151,8 +154,18 @@ def scenarios(split: str) -> list[Scenario]:
     return result
 
 
+# The detector set this pilot was designed and frozen against. The pilot measures
+# whether an investigator *discovers* follow-up evidence detection did not flag, so its
+# premise is a property of the rule set: v8's ATH-014 reads `reg save HKLM\SAM` and
+# `esentutl ... ntds.dit` -- the pilot's malicious follow-ups -- and running it here would
+# pre-flag exactly the evidence the benchmark asks the investigator to find (prepare()
+# refuses that case rather than scoring it). Pinned, not filtered after the fact, so a
+# rule added later cannot quietly change what this benchmark means.
+PILOT_RULE_IDS: tuple[str, ...] = RULE_IDS_BEFORE_V8
+
+
 def prepare(scenario):
-    hunt = run_hunt(scenario.telemetry)
+    hunt = run_hunt(scenario.telemetry, rule_ids=list(PILOT_RULE_IDS))
     cases = correlate(hunt.findings, scenario.telemetry)
     candidates = [case for case in cases if "ATH-007" in case.rule_ids]
     if len(candidates) != 1:
@@ -196,7 +209,41 @@ def profile_for(version):
         return ControlPlaneProfile()
     if version == "operational-v7":
         return AncestryGuardProfile()
+    for rung in V8_PROFILES:
+        if version == rung.version:
+            return rung()
     raise ValueError("unknown operational profile")
+
+
+OPERATIONAL_VERSIONS = ("operational-v2", "operational-v3", "operational-v4", "operational-v5",
+                        "operational-v6", "operational-v7", *(rung.version for rung in V8_PROFILES))
+"""Every version :func:`profile_for` accepts, in order: the choices each CLI offers."""
+
+
+def _v8_protocol(profile):
+    """The freeze's protocol text for a v8 rung, generated from its declared switches."""
+    switches = profile.switches()
+    parts = ["as v7, plus the v8 evidence surface: each process row shows its image path, a derived "
+             "path class, its version-info company text (company=none when empty; labelled as not a "
+             "signature) and on how many hosts that exact path ran; process_tree shows ancestors with "
+             "the same fields and makes them citable"]
+    if switches["v8_probes"]:
+        parts.append("parent_activity (the seed parent's other children) and image_prevalence probes")
+    if switches["coverage_aware_menu"]:
+        parts.append("network probes hidden when the case has no network rows, with the prompt saying "
+                     "so; the v8 menu wording for the seed's process_tree")
+    parts.append(f"at most {switches['max_probes']} probes within {switches['token_budget']} tokens per case")
+    parts.append("the v8 system prompt" if switches["system_prompt"] == "v8" else "the v7 system prompt")
+    parts.append(f"benign guard {switches['benign_guard']}")
+    if switches["no_probe_rule"]:
+        parts.append("the no-probe rule: a malicious or benign concluded with zero probes becomes abstain, "
+                     "with the reason recorded")
+    if switches.get("reference_guidance"):
+        parts.append(f"reference guidance {switches['reference_guidance']}: each round's prompt lists that "
+                     "round's valid observation references, and the one repair request names the invalid "
+                     "and the valid references; an invalid reply after repair still fails closed")
+    return f"{profile.version.capitalize()}: " + "; ".join(parts) + (
+        ". Both arms use the same evidence verifier and 300-second profile.")
 
 
 def make_freeze(split, model_description, model_configuration, repeats=2, profile=None):
@@ -231,6 +278,11 @@ def make_freeze(split, model_description, model_configuration, repeats=2, profil
                     "baseline": PROTOCOL["baseline"].replace("operational-v2", "operational-v7"),
                     "d1": "Operational-v7: as v6, plus a benign guard in code: a model benign on a case whose seed holds a process-creation record becomes abstain, with the reason recorded, unless a tool showed that process's parent during the run. The v7 system prompt drops the signed-program benign cue, says absence of evidence of harm is not evidence of benign intent, and asks for the ancestry before a benign. Both arms use the same evidence verifier and 300-second profile.",
                     "holdout": "Exploratory: v7 was written after reading the holdout-v1-windows rows, which are now seen. Development/regression only; any claim needs a fresh holdout. New freezes; preserve all failures. No tuning within a freeze."}
+    if isinstance(profile, V8_LADDER[0]):
+        protocol = {**protocol,
+                    "baseline": PROTOCOL["baseline"].replace("operational-v2", profile.version),
+                    "d1": _v8_protocol(profile),
+                    "holdout": "Exploratory: the v8 ladder was written after the holdout-v1-windows forensic replay; those cases are seen. Development/regression only; any claim needs a fresh holdout. New freezes; preserve all failures. No tuning within a freeze."}
     body = {"version": VERSION, "protocol": protocol, "split": split, "repeats": repeats,
             "source_sha256": source_hash(), "manifest": manifest(split),
             "profile": profile.to_dict(), "profile_sha256": profile.sha256(),
@@ -267,6 +319,29 @@ def _model_name(client):
     return getattr(client, "model", None) or None
 
 
+def rendered_ids(state):
+    """Event ids the model was actually shown, or ``None`` when the row cannot say.
+
+    ``shown_ids`` is what a tool *kept* (its row cap); an observation then renders a
+    bounded part of that. Operational-v8 records the ids its observations rendered
+    (``shown_event_ids``); a v3-v7 row falls back to the events its rounds' catalogs
+    rendered as R references (a subset of what it saw). A row with neither -- the
+    deterministic arm, operational-v2 -- has no model view to count.
+    """
+    investigation = state.investigation or {}
+    if "shown_event_ids" in investigation:
+        return frozenset(str(e) for e in investigation["shown_event_ids"])
+    catalogs = [r["catalog"] for r in investigation.get("rounds", []) if isinstance(r.get("catalog"), dict)]
+    if not catalogs:
+        return None
+    return frozenset(str(e) for catalog in catalogs for assertion in catalog.values()
+                     for e in _assertion_ids(assertion))
+
+
+def _assertion_ids(assertion):
+    return [e for e in (assertion.get("event_id"), assertion.get("other_event_id")) if e]
+
+
 def evaluate_case(scenario, arm, client=None, *, scripted=False, profile=None, prepared=None):
     if arm not in ("deterministic", "d1") or (arm == "d1" and client is None):
         raise ValueError("d1 requires a client; arm must be deterministic or d1")
@@ -284,6 +359,7 @@ def evaluate_case(scenario, arm, client=None, *, scripted=False, profile=None, p
     invalid = [c for c in state.claims if c.assertions and verifier.check(c) is not None]
     assertions = {a for c in state.claims for a in c.assertions}
     surfaced = shown_ids(state)
+    rendered = rendered_ids(state) if arm == "d1" else None
     cited = set(state.evidence_ids)
     useful = set(scenario.useful_ids)
     scores = {
@@ -293,6 +369,9 @@ def evaluate_case(scenario, arm, client=None, *, scripted=False, profile=None, p
         "false_benign": scenario.expected_decision == "malicious" and decision == "benign",
         "missing_data_abstained": scenario.expected_decision == "abstain" and complete and decision == "abstain",
         "useful_available": len(useful), "useful_retrieved": len(useful & surfaced),
+        # Additive: useful_retrieved counts what tools kept, including rows no
+        # observation rendered; useful_shown counts only what the model saw.
+        "useful_shown": len(useful & rendered) if rendered is not None else None,
         "useful_cited": len(useful & cited),
         "link_available": scenario.link is not None, "link_recovered": scenario.link in assertions if scenario.link else False,
         "rejected_claims": len(state.rejected_claims), "accepted_invalid_predicates": len(invalid),
@@ -346,7 +425,7 @@ def validate_row(row, freeze):
         raise ValueError("row case metadata does not match the frozen manifest")
 
 
-CASE_METADATA_FIELDS = ("platform", "provenance_class", "quadrant", "holdout_role", "seed_type")
+CASE_METADATA_FIELDS = ("platform", "provenance_class", "quadrant", "holdout_role", "seed_type", "source_id", "capture")
 DECISION_LABELS = ("malicious", "benign", "abstain")
 
 
@@ -408,9 +487,15 @@ def arm_metrics(rows, expected_labels):
                        "unknown_rows": max(unknown for _, unknown in tools.values()),
                        "probes_run": sum(probes),
                        "probes_per_row": sum(probes) / len(probes) if probes else None},
-        "evidence": {metric: sum(s[metric] for s in scores) for metric in (
+        "evidence": {**{metric: sum(s[metric] for s in scores) for metric in (
             "useful_available", "useful_retrieved", "useful_cited", "link_available", "link_recovered",
             "rejected_claims", "accepted_invalid_predicates")},
+            # Additive, and only where some row carries it: a summary of rows scored
+            # before useful_shown existed stays byte-identical. A row that cannot say
+            # (deterministic arm, an older row) is counted as unknown, never as zero.
+            **({"useful_shown": sum(s.get("useful_shown") or 0 for s in scores),
+                "useful_shown_unknown_rows": sum(s.get("useful_shown") is None for s in scores)}
+               if any("useful_shown" in s for s in scores) else {})},
     }
 
 
@@ -620,48 +705,60 @@ def run_rows(out, freeze, cases, client, profile, arm_choice, evaluate):
     for repeat in range(1, freeze["repeats"] + 1):
         for scenario in cases:
             for arm in arms:
-                path = out / "rows" / f"{scenario.key}_{arm}_{repeat}.json"
-                if path.exists():
-                    old = json.loads(path.read_text(encoding="utf-8"))
-                    validate_row(old, freeze)
-                    if (old["sample"], old["arm"], old["repeat"]) != (scenario.key, arm, repeat):
-                        raise ValueError("existing row identity does not match its filename")
-                    continue
-                guard = None
-                if arm == "d1":
-                    guard = check_ram(ram_floor_for(freeze["model"].get("parameter_size")),
-                                      available_ram_bytes(), client.resident_bytes()).to_dict()
-                    if guard["ok"] is not True:
-                        # ok None (unmeasurable, or no floor) blocks too, as it always has;
-                        # the stub's reason keeps the two apart.
-                        reason = "RAM guard" if guard["ok"] is False else "RAM guard could not decide"
-                        stub = write_attempt(out, freeze, scenario.key, arm, repeat, BLOCKED,
-                                             reason=reason, ram_guard=guard)
-                        print(json.dumps({"blocked": "RAM guard", "stub": stub.name, **guard}), flush=True)
-                        return 3
-                try:
-                    row, report = evaluate(scenario, arm, client if arm == "d1" else None, profile=profile)
-                except Exception as error:
-                    trace = traceback.format_exc()
-                    stub = write_attempt(out, freeze, scenario.key, arm, repeat, ERRORED,
-                                         reason="exception during evaluation", ram_guard=guard,
-                                         error={"type": type(error).__name__, "message": str(error)[:TRACEBACK_CHARS],
-                                                "traceback_tail": trace[-TRACEBACK_CHARS:],
-                                                "traceback_truncated": len(trace) > TRACEBACK_CHARS})
-                    print(json.dumps({"errored": type(error).__name__, "stub": stub.name}), flush=True)
-                    raise
-                row.update({"repeat": repeat, "freeze_sha256": freeze["freeze_sha256"], "ram_guard": guard,
-                            "host_memory": host_memory()})
-                metadata = case_metadata(scenario)
-                if metadata:
-                    row["case_metadata"] = metadata
-                write_new(path, seal_row(row))
-                report_path = path.with_suffix(".md")
-                with report_path.open("x", encoding="utf-8") as handle:
-                    handle.write(render_markdown(report))
-                with path.with_suffix(".html").open("x", encoding="utf-8") as handle:
-                    handle.write(render_html(report))
-                print(json.dumps({"sample": scenario.key, "arm": arm, "repeat": repeat, **row["scores"]}), flush=True)
+                if run_row(out, freeze, scenario, arm, repeat, client, profile, evaluate, model_arm=arm == "d1"):
+                    return 3
+    return 0
+
+
+def run_row(out, freeze, scenario, arm, repeat, client, profile, evaluate, *, model_arm, validate=validate_row):
+    """Run one sealed row unless it exists; return 3 when the RAM guard blocks it, else 0.
+
+    The body of :func:`run_rows`, shared with the real-case ladder (holdout-v2), whose
+    arms are named rather than ``deterministic``/``d1``. ``model_arm`` says whether the
+    arm calls the model (RAM guard, client passed). ``validate`` checks an existing row.
+    """
+    path = out / "rows" / f"{scenario.key}_{arm}_{repeat}.json"
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        validate(old, freeze)
+        if (old["sample"], old["arm"], old["repeat"]) != (scenario.key, arm, repeat):
+            raise ValueError("existing row identity does not match its filename")
+        return 0
+    guard = None
+    if model_arm:
+        guard = check_ram(ram_floor_for(freeze["model"].get("parameter_size")),
+                          available_ram_bytes(), client.resident_bytes()).to_dict()
+        if guard["ok"] is not True:
+            # ok None (unmeasurable, or no floor) blocks too, as it always has;
+            # the stub's reason keeps the two apart.
+            reason = "RAM guard" if guard["ok"] is False else "RAM guard could not decide"
+            stub = write_attempt(out, freeze, scenario.key, arm, repeat, BLOCKED,
+                                 reason=reason, ram_guard=guard)
+            print(json.dumps({"blocked": "RAM guard", "stub": stub.name, **guard}), flush=True)
+            return 3
+    try:
+        row, report = evaluate(scenario, arm, client if model_arm else None, profile=profile)
+    except Exception as error:
+        trace = traceback.format_exc()
+        stub = write_attempt(out, freeze, scenario.key, arm, repeat, ERRORED,
+                             reason="exception during evaluation", ram_guard=guard,
+                             error={"type": type(error).__name__, "message": str(error)[:TRACEBACK_CHARS],
+                                    "traceback_tail": trace[-TRACEBACK_CHARS:],
+                                    "traceback_truncated": len(trace) > TRACEBACK_CHARS})
+        print(json.dumps({"errored": type(error).__name__, "stub": stub.name}), flush=True)
+        raise
+    row.update({"repeat": repeat, "freeze_sha256": freeze["freeze_sha256"], "ram_guard": guard,
+                "host_memory": host_memory()})
+    metadata = case_metadata(scenario)
+    if metadata:
+        row["case_metadata"] = metadata
+    write_new(path, seal_row(row))
+    report_path = path.with_suffix(".md")
+    with report_path.open("x", encoding="utf-8") as handle:
+        handle.write(render_markdown(report))
+    with path.with_suffix(".html").open("x", encoding="utf-8") as handle:
+        handle.write(render_html(report))
+    print(json.dumps({"sample": scenario.key, "arm": arm, "repeat": repeat, **row["scores"]}), flush=True)
     return 0
 
 
@@ -672,7 +769,7 @@ def main(argv=None):
     parser.add_argument("--split", choices=("dev", "heldout"), default="dev")
     parser.add_argument("--model", default="qwen3.5:4b")
     parser.add_argument("--repeats", type=int, default=2)
-    parser.add_argument("--profile", choices=("operational-v2", "operational-v3", "operational-v4", "operational-v5", "operational-v6", "operational-v7"), default="operational-v2",
+    parser.add_argument("--profile", choices=OPERATIONAL_VERSIONS, default="operational-v2",
                         help="Profile for a new freeze; saved runs always use their frozen profile")
     parser.add_argument("--arm", choices=("both", "deterministic", "d1"), default="both")
     args = parser.parse_args(argv)

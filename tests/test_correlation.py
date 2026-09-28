@@ -63,12 +63,14 @@ def _mk(
 
 
 def test_the_intrusion_forms_a_single_case(intrusion_case, data_dir) -> None:
-    """11 findings: the original 9 plus ATH-009/ATH-010, promoted by the Milestone 6
-    detection-engineering loop, which correlate into the SAME case because their
-    evidence shares process lineage/host with the rest of the chain."""
+    """12 findings: the original 9 plus ATH-009/ATH-010, promoted by the Milestone 6
+    detection-engineering loop, plus v8's ATH-014 -- all correlate into the SAME case
+    because their evidence shares process lineage/host with the rest of the chain.
+    ATH-014 cites the very comsvcs MiniDump event ATH-004 cites, so it can only join
+    this case; the subset assertion below is what proves it adds no foreign event."""
     gt = load_ground_truth(data_dir)
     attack_ids = set(gt["scenarios"]["intrusion"]["event_ids"])
-    assert len(intrusion_case.findings) == 11
+    assert len(intrusion_case.findings) == 12
     assert set(intrusion_case.event_ids) <= attack_ids
 
 
@@ -81,7 +83,7 @@ def test_case_spans_both_hosts_of_the_intrusion(intrusion_case) -> None:
 def test_case_contains_the_expected_rule_sequence(intrusion_case) -> None:
     assert intrusion_case.rule_ids == (
         "ATH-001", "ATH-002", "ATH-003", "ATH-004", "ATH-005",
-        "ATH-006", "ATH-007", "ATH-008", "ATH-009", "ATH-010",
+        "ATH-006", "ATH-007", "ATH-008", "ATH-009", "ATH-010", "ATH-014",
     )
 
 

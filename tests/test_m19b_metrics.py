@@ -981,6 +981,7 @@ def test_arm_a_on_the_m19_manifest_is_unchanged_by_the_defect_fixes() -> None:
     from ath.environment import build_environment_model
     from ath.evaluation.ablation import load_manifest
     from ath.evaluation.suite import standard_suite
+    from ath.hunting.base import RULE_IDS_BEFORE_V8
     from ath.triage import assess_findings, set_aside_ids
 
     manifest_payload = json.loads((M19 / "MANIFEST.json").read_text(encoding="utf-8"))
@@ -1002,7 +1003,11 @@ def test_arm_a_on_the_m19_manifest_is_unchanged_by_the_defect_fixes() -> None:
         if not corpus_entries:
             continue
         telemetry = incident.telemetry
-        hunt = run_hunt(telemetry)
+        # M19 was measured with the pre-v8 rule set. v8's ATH-014 adds a twelfth finding
+        # to INC-001 (the same comsvcs MiniDump ATH-004 cites), which is a new rule, not a
+        # defect fix -- so the replay pins the rule set M19 ran, and this still proves
+        # the fixes moved nothing M19 published.
+        hunt = run_hunt(telemetry, rule_ids=list(RULE_IDS_BEFORE_V8))
         environment = build_environment_model(telemetry)
         assessments = assess_findings(hunt.findings, environment)
         cases = correlate(

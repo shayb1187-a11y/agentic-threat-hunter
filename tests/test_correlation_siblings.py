@@ -378,7 +378,11 @@ def test_the_relation_never_joins_two_scenarios(data_dir, telemetry) -> None:
                 f"sibling_lineage joined {left.rule_id} and {right.rule_id} across "
                 f"{scenarios_of(left)} and {scenarios_of(right)}"
             )
-    assert fired == 3
+    # Five since v8, not three. ATH-014 cites the same comsvcs MiniDump event ATH-004
+    # cites, so it inherits ATH-004's one sibling pair (with ATH-010) and forms a
+    # same-event pair with ATH-004 itself. Both new pairs are inside the intrusion --
+    # the scenario assertion above is the part that matters, and it still holds.
+    assert fired == 5
 
 
 def test_the_relation_merges_exactly_two_pairs(telemetry) -> None:
@@ -392,8 +396,10 @@ def test_the_relation_merges_exactly_two_pairs(telemetry) -> None:
     before = correlate(findings, telemetry, NO_SIBLINGS)
     after = correlate(findings, telemetry)
 
-    assert sorted(len(c.findings) for c in before) == [1, 1, 2, 11]
-    assert sorted(len(c.findings) for c in after) == [2, 2, 11]
+    # The intrusion case holds 12 findings since v8 (ATH-014 joins on shared evidence
+    # with ATH-004, with or without this relation); the relation's effect is unchanged.
+    assert sorted(len(c.findings) for c in before) == [1, 1, 2, 12]
+    assert sorted(len(c.findings) for c in after) == [2, 2, 12]
 
 
 def test_inc_001_is_untouched(data_dir) -> None:

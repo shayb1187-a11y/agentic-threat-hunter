@@ -78,5 +78,5 @@ def test_every_high_plus_rule_is_therefore_untriageable_today() -> None:
     untriageable = sorted(d.rule_id for d in all_detectors() if d.severity in (Severity.HIGH, Severity.CRITICAL))
     assert untriageable == [
         "ATH-001", "ATH-004", "ATH-005", "ATH-006", "ATH-007", "ATH-011", "ATH-012",
-        "AWS-001", "AWS-002", "K8S-001", "K8S-002",
+        "ATH-014", "AWS-001", "AWS-002", "K8S-001", "K8S-002",
     ]

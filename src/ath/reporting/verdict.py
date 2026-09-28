@@ -19,6 +19,7 @@ Two rules shape every function in this module:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from ath.agent.state import InvestigationState, InvestigationStatus, shown_ids
@@ -26,6 +27,7 @@ from ath.reporting.models import (
     InvestigationStep,
     InvestigationTree,
     ModelExplanation,
+    OperationalSummary,
     Verdict,
 )
 
@@ -100,6 +102,8 @@ TRIAGE_SOURCE = "deterministic triage of the seed findings"
 MODEL_SOURCE = "the model's concluding round"
 GUARD_SOURCE = "the benign guard, which withheld the model's benign disposition: {reason}"
 """Operational-v7 only: the application, not the model, made this run an Abstain."""
+NO_PROBE_SOURCE = "the no-probe rule, which withheld the model's {disposition} disposition: {reason}"
+"""Operational-v8 only: the model concluded without a probe, so the application made it an Abstain."""
 
 
 def build_verdict(
@@ -159,8 +163,13 @@ def build_verdict(
 
     label = "Incomplete" if reasons else _DISPOSITIONS[str(disposition)]
     guard = operational.get("benign_guard") or {}
-    guarded = label == "Abstain" and bool(guard.get("applied"))
-    if guarded:
+    no_probe = operational.get("no_probe_rule") or {}
+    # The no-probe rule runs first; when both withheld the verdict, it is the one named.
+    guarded = label == "Abstain" and bool(guard.get("applied") or no_probe.get("applied"))
+    if label == "Abstain" and no_probe.get("applied"):
+        source = NO_PROBE_SOURCE.format(disposition=no_probe.get("model_disposition") or "unknown",
+                                        reason=no_probe.get("reason") or "no reason recorded")
+    elif guarded:
         source = GUARD_SOURCE.format(reason=guard.get("reason") or "no reason recorded")
     concluding = _concluding_round(state)
     supporting: tuple[str, ...] = ()
@@ -178,6 +187,11 @@ def build_verdict(
     else:
         model_text = model or "not recorded in the investigation state"
     profile = (operational.get("profile") or {}).get("version", "") if operational else ""
+    notes = []
+    predating = ancestry_unavailable_count(guard)
+    if predating:
+        notes.append(f"ancestry unavailable for {predating} seed process(es): the parent was "
+                     "created before the telemetry capture began")
     return Verdict(
         disposition=label,
         incomplete_reasons=tuple(reasons),
@@ -190,7 +204,81 @@ def build_verdict(
         profile=profile or "not recorded",
         model=model_text,
         disposition_source="" if label == "Incomplete" else source,
+        notes=tuple(notes),
     )
+
+
+def ancestry_unavailable_count(guard: dict[str, Any]) -> int:
+    """How many seed processes the guard recorded as having a parent that predates the
+    capture, read defensively: the field is ``parents_predating_capture`` today and may
+    be renamed, so any key naming a predating parent (or unavailable ancestry) is read,
+    whether it holds ids, a mapping or a count."""
+    for key, value in (guard or {}).items():
+        name = str(key).lower()
+        if "predat" not in name and "ancestry_unavailable" not in name:
+            continue
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return max(value, 0)
+        if isinstance(value, (list, tuple, set, frozenset, dict)):
+            return len(value)
+    return 0
+
+
+def build_operational(state: InvestigationState) -> OperationalSummary:
+    """The run's operational audit, as recorded; ``None`` for anything it did not record."""
+    operational = state.investigation.get("operational") or {}
+    guard = operational.get("benign_guard")
+    rule = operational.get("no_probe_rule")
+    rule_text = None
+    if isinstance(rule, dict):
+        rule_text = (("applied" if rule.get("applied") else "not applied")
+                     + (f": {rule['reason']}" if rule.get("reason") else ""))
+    profile = operational.get("profile") or {}
+    return OperationalSummary(
+        profile=profile.get("version") or None,
+        profile_sha256=operational.get("profile_sha256"),
+        engine=engine_of(state),
+        elapsed_seconds=operational.get("elapsed_seconds"),
+        tokens_used=operational.get("tokens_used"),
+        guard=(guard.get("version") or profile.get("benign_guard")) if isinstance(guard, dict)
+        else profile.get("benign_guard"),
+        guard_applied=bool(guard.get("applied")) if isinstance(guard, dict) else None,
+        guard_reason=str(guard.get("reason")) if isinstance(guard, dict) and guard.get("reason") else None,
+        no_probe_rule=rule_text,
+        tool_calls_served=operational.get("tool_calls_served"),
+        tool_calls_refused=operational.get("tool_calls_refused"),
+    )
+
+
+def process_image_lines(telemetry: Any, event_ids: Any) -> dict[str, str]:
+    """``event_id -> "<name>: image '<path>' (<class>); company '<text>'"`` for each
+    process row among ``event_ids`` that records an image or a company. Recorded
+    telemetry, so the renderers treat it as untrusted text."""
+    from ath.agent.path_class import path_class
+
+    procs = getattr(telemetry, "processes", None)
+    wanted = {str(e) for e in event_ids}
+    if procs is None or procs.empty or not wanted:
+        return {}
+    lines = {}
+    for row in procs[procs["event_id"].astype(str).isin(wanted)].to_dict("records"):
+        image, company = _recorded(row.get("file_path")), _recorded(row.get("signer"))
+        if not image and not company:
+            continue
+        parts = [f"image '{image}' ({path_class(image) or 'unclassified'})" if image else "image not recorded"]
+        if company:
+            parts.append(f"company '{company}' (version-info text, not a signature)")
+        lines[str(row["event_id"])] = f"{_recorded(row.get('process_name')) or '?'}: " + "; ".join(parts)
+    return lines
+
+
+def _recorded(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text in ("", "nan", "None", "NaT", "<NA>") else text
 
 
 def _evidence_basis(
@@ -231,14 +319,36 @@ def _evidence_basis(
     return "; ".join(parts) + "."
 
 
-def build_investigation_tree(state: InvestigationState, title: str) -> InvestigationTree:
+def build_investigation_tree(state: InvestigationState, title: str,
+                             telemetry: Any = None) -> InvestigationTree:
     """Initial alert, then every step the run took, in order.
 
     A D1 run's branches are its model-chosen probes (with the model's stated reason and
     the new events each returned); a deterministic run's branches are its specialist
     steps (with the plan log's reason). A probe the model named but that was not on its
-    menu is shown as not run, rather than silently omitted.
+    menu is shown as not run, rather than silently omitted. With ``telemetry``, each
+    shown process row that records an image carries its path, path class and company.
     """
+    tree = _build_tree(state, title)
+    if telemetry is None:
+        return tree
+    shown = [e for step in tree.steps for e in step.new_event_ids[:_TREE_IDS_SHOWN]]
+    images = process_image_lines(telemetry, list(tree.seed_event_ids[:_TREE_IDS_SHOWN]) + shown)
+    if not images:
+        return tree
+
+    def lines(ids):
+        return tuple(f"{e} {images[e]}" for e in ids[:_TREE_IDS_SHOWN] if e in images)
+
+    return replace(tree, seed_process_images=lines(tree.seed_event_ids),
+                   steps=tuple(replace(s, process_images=lines(s.new_event_ids)) for s in tree.steps))
+
+
+_TREE_IDS_SHOWN = 6
+"""As many ids as the renderers list inline per tree node."""
+
+
+def _build_tree(state: InvestigationState, title: str) -> InvestigationTree:
     case = state.case
     seed = set(case.event_ids)
     engine = engine_of(state)

@@ -113,7 +113,7 @@ def _table(headers: tuple[str, ...], rows: list[list[str]]) -> str:
 def render_html(report: Report) -> str:
     """Render the full report as one self-contained HTML page."""
     sections = [
-        _header(report), _verdict(report), _tree(report), _reasoning(report),
+        _header(report), _verdict(report), _operational(report), _tree(report), _reasoning(report),
         _section("Executive Summary", f"<p>{_e(report.executive_summary)}</p>"),
         _timeline(report), _findings(report), _recommended(report), _limitations(report),
         _trace(report), _appendix(report),
@@ -179,9 +179,23 @@ def _verdict(report: Report) -> str:
     else:
         rows.append(("Supporting event ids",
                      "none; no final disposition was reached, so nothing is cited in support of one"))
+    rows += [("Note", _e(note)) for note in verdict.notes]
     body = (f'<div class="card" id="verdict">{_meta(rows)}</div>\n'
             f'<p class="muted">{_e(NO_CONFIDENCE_NOTE)}</p>')
     return _section("Verdict", body)
+
+
+def _operational(report: Report) -> str:
+    """How the run executed -- always rendered, "not recorded" where the run did not say."""
+    if report.operational is None:
+        return ""
+    rows = [(label, _e(value)) for label, value in report.operational.rows()]
+    return _section("Operational", f'<div class="card" id="operational">{_meta(rows)}</div>')
+
+
+def _images(lines: tuple[str, ...]) -> str:
+    """Recorded image lines (untrusted telemetry text), escaped."""
+    return "".join(f'<div class="muted"><span class="tag">image</span> {_e(line)}</div>' for line in lines)
 
 
 def _tree(report: Report) -> str:
@@ -207,7 +221,8 @@ def _tree(report: Report) -> str:
         if step.new_event_ids or step.new_event_count:
             shown = f"; shown: {_ids(step.new_event_ids)}" if step.new_event_ids else ""
             detail.append(f'<span class="tag">new events</span> {_e(step.new_event_count)} retrieved{shown}')
-        steps.append(f"<li>{head}" + "".join(f"<div>{d}</div>" for d in detail) + "</li>")
+        steps.append(f"<li>{head}" + "".join(f"<div>{d}</div>" for d in detail)
+                     + _images(step.process_images) + "</li>")
     if not steps:
         steps.append('<li class="muted">no ' + ("probes" if tree.engine == "d1" else "steps") + " run</li>")
     stop = f'<div class="muted">stopped: {_e(tree.stop_reason)}</div>' if tree.stop_reason else ""
@@ -216,7 +231,8 @@ def _tree(report: Report) -> str:
         '<ul class="tree">\n'
         f'<li><span class="node">Initial alert:</span> {_e(tree.alert_title)}'
         f'<div class="muted">rules {_e(", ".join(tree.rule_ids))}; '
-        f"{_e(len(tree.seed_event_ids))} seed event(s): {_ids(tree.seed_event_ids)}</div></li>\n"
+        f"{_e(len(tree.seed_event_ids))} seed event(s): {_ids(tree.seed_event_ids)}</div>"
+        f"{_images(tree.seed_process_images)}</li>\n"
         '<li class="arrow" aria-hidden="true">&darr;</li>\n'
         f'<li><span class="node">ATH investigation</span> <span class="muted">(engine {_e(tree.engine)})</span>'
         f"<ul>{''.join(steps)}</ul>{stop}</li>\n"
@@ -307,10 +323,20 @@ def _appendix(report: Report) -> str:
         return ""
     rows = [[f"<code>{_e(e.event_id)}</code>", _e(e.timestamp.strftime("%H:%M:%S")),
              _e(e.device), _e(e.user), _e(e.summary)] for e in report.evidence_appendix]
+    headers = ("Event ID", "Time", "Device", "User", "Summary")
+    # The image column appears only when some process row records an image or company.
+    if any(e.image or e.company for e in report.evidence_appendix):
+        headers += ("Image (path class; company)",)
+        for row, e in zip(rows, report.evidence_appendix):
+            parts = ([f"{e.image} ({e.path_class or 'unclassified'})"] if e.image
+                     else ["image not recorded"] if e.company else [])
+            if e.company:
+                parts.append(f"company '{e.company}' (version-info text, not a signature)")
+            row.append(_e("; ".join(parts)))
     return _section("Evidence Appendix",
                     f"<p class=\"muted\">All {len(rows)} telemetry events underlying this report, "
                     "chronologically.</p>"
-                    + _table(("Event ID", "Time", "Device", "User", "Summary"), rows))
+                    + _table(headers, rows))
 
 
 # -- run index ---------------------------------------------------------------------------

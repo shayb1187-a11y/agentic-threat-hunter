@@ -35,6 +35,11 @@ class EvidenceAppendixEntry:
         source: Which TelemetrySource produced this event (e.g. "synthetic" or
             "defender_export"). Carried through so a report is honest about whether it
             describes a demo scenario or a real, imported investigation.
+        image: A process row's recorded image path (``""`` when none is recorded or
+            the row is not a process).
+        path_class: The class of ``image`` (see :mod:`ath.agent.path_class`).
+        company: The version-info company text the file declares about itself -- not a
+            signature.
     """
 
     event_id: str
@@ -43,6 +48,9 @@ class EvidenceAppendixEntry:
     user: str
     summary: str
     source: str = ""
+    image: str = ""
+    path_class: str = ""
+    company: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +60,9 @@ class EvidenceAppendixEntry:
             "user": self.user,
             "summary": self.summary,
             "source": self.source,
+            # Only on process rows that record them, so every other row serialises as before.
+            **({"image": self.image, "path_class": self.path_class, "company": self.company}
+               if self.image or self.company else {}),
         }
 
 
@@ -119,6 +130,9 @@ class Verdict:
     profile: str = ""
     model: str = ""
     disposition_source: str = ""
+    notes: tuple[str, ...] = ()
+    """Facts about the verdict's basis a reader needs beside it (e.g. seed processes
+    whose ancestry the capture could not contain). Recorded, never inferred."""
 
     def __post_init__(self) -> None:
         if self.disposition not in VERDICT_LABELS:
@@ -142,7 +156,74 @@ class Verdict:
             "profile": self.profile,
             "model": self.model,
             "disposition_source": self.disposition_source,
+            **({"notes": list(self.notes)} if self.notes else {}),
         }
+
+
+@dataclass(frozen=True)
+class OperationalSummary:
+    """How the run was executed, from the operational audit: rendered on every report.
+
+    Every field is copied from what the run recorded; a value the run did not record
+    is ``None`` (rendered "not recorded"), never estimated.
+
+    Attributes:
+        profile: The operational profile's version (e.g. ``operational-v8``).
+        profile_sha256: Digest of the profile's declared configuration.
+        engine: ``d1``, ``deterministic`` or ``orchestrator``.
+        elapsed_seconds: Wall-clock run time.
+        tokens_used: Model tokens counted by the operational layer.
+        guard: The benign guard's version, when the profile has one.
+        guard_applied: Whether the guard withheld a benign disposition.
+        guard_reason: The guard's recorded reason.
+        no_probe_rule: The no-probe rule's outcome (``applied: <reason>`` or
+            ``not applied: <reason>``), or ``None`` when the profile has no such rule.
+        tool_calls_served: Tool calls the toolbox answered.
+        tool_calls_refused: Tool calls refused by the tool budget.
+    """
+
+    profile: str | None = None
+    profile_sha256: str | None = None
+    engine: str = ""
+    elapsed_seconds: float | None = None
+    tokens_used: int | None = None
+    guard: str | None = None
+    guard_applied: bool | None = None
+    guard_reason: str | None = None
+    no_probe_rule: str | None = None
+    tool_calls_served: int | None = None
+    tool_calls_refused: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile": self.profile, "profile_sha256": self.profile_sha256, "engine": self.engine,
+            "elapsed_seconds": self.elapsed_seconds, "tokens_used": self.tokens_used,
+            "guard": self.guard, "guard_applied": self.guard_applied, "guard_reason": self.guard_reason,
+            "no_probe_rule": self.no_probe_rule, "tool_calls_served": self.tool_calls_served,
+            "tool_calls_refused": self.tool_calls_refused,
+        }
+
+    def rows(self) -> list[tuple[str, str]]:
+        """Label/value pairs as both renderers show them (values not yet escaped)."""
+        def known(value: Any, suffix: str = "") -> str:
+            return "not recorded" if value is None else f"{value}{suffix}"
+
+        if self.guard is None:
+            guard = "none in this profile"
+        else:
+            guard = (f"{self.guard}: " + ("applied" if self.guard_applied else "not applied")
+                     + (f" ({self.guard_reason})" if self.guard_reason else ""))
+        elapsed = None if self.elapsed_seconds is None else f"{self.elapsed_seconds:.1f}"
+        digest = f" (sha256 {self.profile_sha256[:12]})" if self.profile_sha256 else ""
+        return [
+            ("Profile", known(self.profile) + digest),
+            ("Engine", self.engine or "not recorded"),
+            ("Elapsed", known(elapsed, " s")),
+            ("Tokens used", known(self.tokens_used)),
+            ("Benign guard", guard),
+            ("No-probe rule", self.no_probe_rule or "none in this profile"),
+            ("Tool calls", f"{known(self.tool_calls_served)} served, {known(self.tool_calls_refused)} refused"),
+        ]
 
 
 @dataclass(frozen=True)
@@ -172,6 +253,8 @@ class InvestigationStep:
     tools: tuple[str, ...] = ()
     new_event_ids: tuple[str, ...] = ()
     new_event_count: int = 0
+    process_images: tuple[str, ...] = ()
+    """One line per shown process row that records an image: path, class, company."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +262,7 @@ class InvestigationStep:
             "reason": self.reason, "reason_source": self.reason_source,
             "tools": list(self.tools), "new_event_ids": list(self.new_event_ids),
             "new_event_count": self.new_event_count,
+            **({"process_images": list(self.process_images)} if self.process_images else {}),
         }
 
 
@@ -201,12 +285,15 @@ class InvestigationTree:
     engine: str
     steps: tuple[InvestigationStep, ...] = ()
     stop_reason: str = ""
+    seed_process_images: tuple[str, ...] = ()
+    """One line per shown seed process row that records an image: path, class, company."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "alert_title": self.alert_title, "rule_ids": list(self.rule_ids),
             "seed_event_ids": list(self.seed_event_ids), "engine": self.engine,
             "steps": [s.to_dict() for s in self.steps], "stop_reason": self.stop_reason,
+            **({"seed_process_images": list(self.seed_process_images)} if self.seed_process_images else {}),
         }
 
 
@@ -317,6 +404,9 @@ class Report:
     """The model's concluding explanations, verbatim. Empty for deterministic runs."""
     elapsed_seconds: float | None = None
     """Wall-clock run time, when the operational audit recorded it."""
+    operational: OperationalSummary | None = None
+    """How the run executed (profile, engine, budgets, guard, no-probe rule, tool calls).
+    Always set by ``build_report``; every value is from the run's own audit."""
 
     @property
     def all_claims(self) -> tuple[Claim, ...]:
@@ -365,4 +455,5 @@ class Report:
             ),
             "reasoning_summary": [e.to_dict() for e in self.reasoning_summary],
             "elapsed_seconds": self.elapsed_seconds,
+            "operational": self.operational.to_dict() if self.operational else None,
         }

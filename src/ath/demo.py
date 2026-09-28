@@ -15,6 +15,9 @@ writes everything under ``--out``, and never touches ``data/raw`` or the network
 5. **Measured honestly** -- the holdout-v1-windows headline, from
    :data:`HOLDOUT_V1_WINDOWS`. ``tests/test_demo.py`` checks those numbers against
    ``docs/holdout-v1-windows-results.md`` so the page cannot drift from the evidence.
+   Below that headline, a separately styled DEV-SEEN panel shows the v6 -> v8 ablation
+   ladder re-run on the same, already seen cases, from :data:`DEV_SEEN_V8_LADDER`. It is
+   labelled "not a result" and checked against ``docs/v8-dev-seen-ladder.md``.
 
 The landing page is one self-contained file: inline CSS, light and dark themes, no
 script, no external asset. Every string is HTML-escaped, including the text that came
@@ -74,6 +77,37 @@ HOLDOUT_V1_WINDOWS = {
 """The holdout-v1-windows headline shown in section 5. It is the only copy of these numbers
 in the code. ``tests/test_demo.py`` parses each one from
 ``docs/holdout-v1-windows-results.md`` and compares."""
+
+
+def _rung(rung, adds, correct, malicious, benign, unsafe, accused, abstained, complete):
+    return {"rung": rung, "adds": adds, "correct": correct, "malicious_correct": malicious,
+            "benign_correct": benign, "unsafe_clears": unsafe, "false_accusations": accused,
+            "abstentions": abstained, "complete": complete}
+
+
+DEV_SEEN_V8_LADDER = {
+    "run_id": "devseen-ladder-a92585184ba4",
+    "model": "qwen3.5:9b",
+    "cases": 12,
+    "malicious_cases": 6,
+    "benign_cases": 6,
+    "rungs": [
+        _rung("v6", "sealed baseline", 5, 0, 5, 3, 1, 3, 12),
+        _rung("v8a", "+ evidence surface", 3, 2, 1, 0, 0, 9, 10),
+        _rung("v8b", "+ sibling & prevalence probes, coverage-aware menu", 7, 4, 3, 0, 0, 5, 11),
+        _rung("v8c", "+ 3 probes, 32k budget", 7, 5, 2, 0, 1, 4, 10),
+        _rung("v8d", "+ v8 prompt", 8, 6, 2, 0, 0, 4, 10),
+        _rung("v8", "+ guard v2, no-probe rule and its prompt sentence", 9, 6, 3, 0, 0, 3, 11),
+    ],
+    "token_ratio": 2.7,
+    "latency_ratio": 2.2,
+    "unusable_rounds": 8,
+    "model_rounds": 251,
+    "doc": REPO + "docs/v8-dev-seen-ladder.md",
+}
+"""The DEV-SEEN v6 -> v8 ladder on the holdout-v1-windows primary cases, model arm. These
+cases were seen and used to design v8, so this is not a result. ``tests/test_demo.py``
+parses the primary table and cost table of ``docs/v8-dev-seen-ladder.md`` and compares."""
 
 SCENARIO_NOTES = {
     "malicious": "Remote service shell, then a credential export.",
@@ -221,7 +255,7 @@ def run_demo(out: Path) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seconds": round(time.perf_counter() - started, 1), "timings": timings,
         "detection": detection, "investigations": investigations, "recorded": recorded,
-        "holdout": HOLDOUT_V1_WINDOWS,
+        "holdout": HOLDOUT_V1_WINDOWS, "dev_seen": DEV_SEEN_V8_LADDER,
     }
     _write_json(out / "demo.json", data)
     (out / "index.html").write_text(render_landing(data), encoding="utf-8")
@@ -251,6 +285,11 @@ a{color:inherit}
 section p.src{font-size:13px;color:var(--muted)}
 .card.case{margin:10px 0}
 .headline{font-size:1.2rem;font-weight:700;color:var(--mal)}
+.devseen{border:2px dashed var(--abs);border-radius:8px;padding:12px 16px;margin:22px 0 8px;background:var(--code)}
+.devseen h3{margin:4px 0 8px;font-size:1.05rem}
+.devseen .tag{color:var(--abs);font-weight:700}
+.devseen .warn{font-weight:600;color:var(--abs)}
+.devseen table{font-size:13px}
 """
 
 
@@ -390,11 +429,48 @@ def _measured_section(h: dict) -> str:
         f"{_e(h['deterministic_rows'] - h['cases'])} secondary Kubernetes benign checks.</li>"
         "<li>Kubernetes malicious discrimination was <b>not evaluated</b>: no suitable fresh, labelled Kubernetes "
         "attack dataset was available.</li>"
-        "<li>A v7 safety fix is in progress. These 12 cases are now seen, so it will be measured on a fresh "
-        "holdout, not on them.</li>"
+        "<li>A safety fix, operational-v8, is implemented. These 12 cases are now seen, so it will be measured "
+        "on a fresh holdout (holdout-v2), not on them.</li>"
         "</ul>"
         '<p class="src">Evidence: ' + _link(h["preregistration"], "pre-registration") + " · "
         + _link(h["results"], "results") + "</p>"
+    )
+
+
+def _dev_seen_panel(v: dict) -> str:
+    """The DEV-SEEN ladder, visually apart from the sealed headline and never worded as a result."""
+    mal, ben, n = v["malicious_cases"], v["benign_cases"], v["cases"]
+    v6, v8a, v8b, v8 = (v["rungs"][i] for i in (0, 1, 2, -1))  # the ladder's fixed order
+    rows = [[f"<b>{_e(r['rung'])}</b>", _e(r["adds"]), _e(f"{r['correct']}/{n}"),
+             _e(f"{r['malicious_correct']}/{mal}"), _e(f"{r['benign_correct']}/{ben}"),
+             _e(f"{r['unsafe_clears']}/{mal}"), _e(f"{r['false_accusations']}/{ben}"),
+             _e(f"{r['abstentions']}/{n}"), _e(f"{r['complete']}/{n}")] for r in v["rungs"]]
+    return (
+        '<aside class="devseen" id="dev-seen">'
+        '<div class="tag">DEV-SEEN · not a result</div>'
+        "<h3>Dev re-run on seen cases: v6 → v8 (not a result)</h3>"
+        '<p class="warn">These same 12 cases were seen and used to design v8, so this is not a result; only a '
+        "fresh holdout (holdout-v2) can measure v8.</p>"
+        f"<p>{_e(v['model'])}, model arm, run <code>{_e(v['run_id'])}</code>. Each rung adds one change to "
+        "the one above it. The v6 row is the sealed run above, not re-run.</p>"
+        + _table(("Rung", "Adds", "Correct", "Malicious recall", "Benign accuracy", "Unsafe clears",
+                  "False accusations", "Abstentions", "Complete"), rows)
+        + f"<p>Cost: full v8 uses about {_e(v['token_ratio'])}× the tokens and {_e(v['latency_ratio'])}× the "
+          "median latency of v6 per case.</p>"
+          "<p>What the ladder suggests on seen cases (hypotheses to test on holdout-v2):</p><ul>"
+          f"<li>Unsafe clears went from {_e(v6['unsafe_clears'])} to {_e(v8a['unsafe_clears'])} once the model "
+          "could see the parent's image path (v8a), before the prompt or guard changed.</li>"
+          f"<li>The sibling probe (v8b) was the biggest single step: correct {_e(v8a['correct'])} → "
+          f"{_e(v8b['correct'])}, malicious recall {_e(v8a['malicious_correct'])} → "
+          f"{_e(v8b['malicious_correct'])}.</li>"
+          f"<li>v8 trades benign accuracy for safety: {_e(v8['benign_correct'])}/{_e(ben)} benign right vs "
+          f"{_e(v6['benign_correct'])}/{_e(ben)} on v6; its abstentions moved from attacks to benign cases.</li></ul>"
+          "<p>Failure mode: in round 1 the model sometimes cites observation references that do not exist "
+          f"({_e(v['unusable_rounds'])} of {_e(v['model_rounds'])} model rounds across the ladder); the call fails closed and counts as "
+          "an abstention. A fix (operational-v8.1) is implemented but not yet measured; it must be frozen before holdout-v2.</p>"
+          "<p>Guard v2 and the no-probe rule never fired in the v8 rung; they remain untested insurance.</p>"
+          '<p class="src">Details: ' + _link(v["doc"], "docs/v8-dev-seen-ladder.md") + "</p>"
+          "</aside>"
     )
 
 
@@ -406,7 +482,7 @@ def render_landing(data: dict) -> str:
         ("correlate", "Correlate", _correlate_section(d)),
         ("investigate", "Investigate with verified evidence", _investigate_section(inv)),
         ("recorded", "The model's recorded runs", _recorded_section(rec)),
-        ("measured", "Measured honestly", _measured_section(h)),
+        ("measured", "Measured honestly", _measured_section(h) + _dev_seen_panel(data["dev_seen"])),
     )
     nav = "".join(f'<a href="#{_e(a)}">{i}. {_e(t)}</a>' for i, (a, t, _) in enumerate(sections, 1))
     body = (

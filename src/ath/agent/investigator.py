@@ -662,10 +662,10 @@ class D1Investigator:
             ))
             process_rows = [r for r in rows if r.get("event_type") == "process"]
             head, tail, dropped = head_tail(rows, MAX_ROWS_SHOWN)
-            lines = [f"[{r['event_id']}] {_row_line(r)}" for r in head]
+            lines = [f"[{r['event_id']}] {self._seed_row_line(r)}" for r in head]
             if dropped:
                 lines.append(f"... {dropped} more cited rows not shown ...")
-            lines += [f"[{r['event_id']}] {_row_line(r)}" for r in tail]
+            lines += [f"[{r['event_id']}] {self._seed_row_line(r)}" for r in tail]
             log.add(
                 "events",
                 f"[cited rows, {len(rows)} of {len(wanted)}, in time order]\n  " + "\n  ".join(lines),
@@ -700,9 +700,25 @@ class D1Investigator:
 
     # -- probes ---------------------------------------------------------------------
 
+    def _seed_row_line(self, row: dict[str, Any]) -> str:
+        """How the seed renders one cited row. A hook so operational-v8 can add the image
+        path and its prevalence; every earlier profile renders :func:`_row_line` exactly."""
+        return _row_line(row)
+
     # A profile that wraps recorded values in untrusted envelopes may have the contract
     # check skip them. Off for every existing profile, which is checked exactly as before.
     contract_ignores_untrusted = False
+
+    # Operational-v8 records every event id its observations rendered, so a scorer can
+    # count what the model saw rather than what a tool kept. Off for every earlier
+    # profile, whose serialised investigation is unchanged.
+    record_shown_ids = False
+
+    def _probe_run_label(self, probe: Probe) -> str:
+        """How "Probes already run" names a probe. A hook: P-numbers are per round, so
+        operational-v8 names the tool and its arguments instead; every earlier profile
+        keeps ``"<ref> <tool>"`` exactly."""
+        return f"{probe.ref} {probe.tool}"
 
     def _menu(
         self, state: InvestigationState, case: InvestigationCase,
@@ -1104,7 +1120,7 @@ class D1Investigator:
             state.plan_log.append(f"step {state.step + 1}: investigator:probe -- {chosen.ref} {chosen.tool}: {answer.probe_reason}")
             self._verify_and_record(state, result)
             already_run.add(chosen.key)
-            probes_run.append(f"{chosen.ref} {chosen.tool}")
+            probes_run.append(self._probe_run_label(chosen))
             children = [c for c in children + new_children if c.get("event_id")]
             destinations = destinations + [d for d in new_destinations if d not in destinations]
             fresh = {e for e in returned if e not in case_ids}
@@ -1176,6 +1192,8 @@ class D1Investigator:
             "stop_reason": stop_reason or "concluded",
             "menu_sizes": [len(r.get("menu", [])) for r in rounds],
         })
+        if self.record_shown_ids:
+            diagnostics["shown_event_ids"] = sorted(log.shown_ids)
         logger.info(
             "%s: D1 finished (%s) after %d probe(s); disposition %s; %d model claim(s)",
             case.case_id, diagnostics["stop_reason"], len(diagnostics["probes_run"]),

@@ -160,6 +160,15 @@ class SourceLoadResult:
     never be recorded instead of a row.
     """
 
+    timestamp_fields: dict[str, int] = field(default_factory=dict)
+    """Kept rows per ``"<table>:<source field>"`` that supplied the event time.
+
+    Filled by sources whose records carry more than one candidate time (the flat Windows
+    layout carries Sysmon's ``UtcTime``, ``TimeCreated``, NXLog's ``EventTime`` and the
+    collector's ``@timestamp``), so a reader can see which clock a table runs on. Empty
+    for sources with one time field.
+    """
+
     @property
     def rows_kept(self) -> int:
         return sum(len(df) for df in self.tables.values())

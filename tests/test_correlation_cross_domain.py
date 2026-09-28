@@ -497,9 +497,14 @@ def test_inc_001_case_is_unchanged(inc_001) -> None:
     it and 31 evidence ids; ``arm_A.json`` recorded event recall 1.0 at 100% purity. A
     correlation change that moved any of those would have changed the baseline M19's
     primary result rests on, which is the one thing this task may not do.
+
+    v8 moves the *finding* count to 14: ATH-014 fires on the comsvcs MiniDump ATH-004
+    already cites. Everything M19's result rests on -- one case, full recall at full
+    purity, no noise case -- is unchanged, and the finding set M19 recorded is still
+    reproduced exactly under the pre-v8 rule set (next test).
     """
     outcome = run_incident(inc_001)
-    assert outcome.findings == 13
+    assert outcome.findings == 14
     assert outcome.cases == 1
     assert outcome.noise_cases == 0
     assert outcome.primary_case_recall == 1.0
@@ -511,10 +516,13 @@ def test_inc_001_case_is_unchanged(inc_001) -> None:
 def test_inc_001_case_has_the_same_finding_set(inc_001) -> None:
     from ath.environment import build_environment_model
     from ath.hunting import HuntConfig, run_hunt
+    from ath.hunting.base import RULE_IDS_BEFORE_V8
     from ath.triage import assess_findings, set_aside_ids
 
     telemetry = inc_001.telemetry
-    hunt = run_hunt(telemetry, config=HuntConfig())
+    # Pinned to the rule set M19 ran: the record is M19's, and v8's ATH-014 is a
+    # twelfth finding M19 never had (see test_inc_001_case_is_unchanged).
+    hunt = run_hunt(telemetry, config=HuntConfig(), rule_ids=list(RULE_IDS_BEFORE_V8))
     assessments = assess_findings(hunt.findings, build_environment_model(telemetry))
     cases = correlate(
         hunt.findings, telemetry, set_aside=set_aside_ids(assessments),

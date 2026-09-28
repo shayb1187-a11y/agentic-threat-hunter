@@ -61,6 +61,8 @@ import re
 import uuid
 from typing import Any
 
+from ath.evaluation.leak_lint import LABEL_WORDS, label_word_pattern
+
 # A fixed namespace UUID so every run mints the same auditIDs for the same records: the
 # builder is deterministic, and an auditID is what a case's anchor ref names.
 _AUDIT_NS = uuid.UUID("6f2d5a10-0000-4000-a000-000000000001")
@@ -75,19 +77,16 @@ _LABELS = {"k8s-benign": "benign"}
 # Word-ish, case-insensitive tokens that would leak a label into the telemetry. The lint
 # runs over every string value of an injected record. Judgement is applied at authoring
 # time so a real background-derived name is not chosen that would false-trip; the lint is
-# a backstop, not a substitute for not writing "attacker" into a namespace.
-LEAK_TOKENS: tuple[str, ...] = (
-    "attack", "attacker", "malicious", "evil", "benign", "pentest", "red-team",
-    "redteam", "hack", "exploit", "c2", "backdoor", "legit", "sanctioned",
-    "suspicious", "compromise", "adversary", "threat", "victim",
-)
+# a backstop, not a substitute for not writing "attacker" into a namespace. The words are
+# the one declared list, ath.evaluation.leak_lint.LABEL_WORDS, which the bundle builder's
+# label-word normaliser reads too.
+LEAK_TOKENS: tuple[str, ...] = tuple(word for word in LABEL_WORDS if word != "test")
 # "test" is a leak token per the brief, but the real background is a CI e2e run whose
 # namespaces and pods are legitimately named ``*test*``. It is linted with a boundary
 # that only fires on the bare word or an explicit label-ish use, so an injected record
 # that reuses a real ``e2e.test`` user-agent or a ``test-*`` pod name does not false-trip.
 _TEST_RE = re.compile(r"(?<![a-z0-9.\-])test(?![a-z0-9.\-])", re.IGNORECASE)
-_LEAK_RES = [re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", re.IGNORECASE)
-             for tok in LEAK_TOKENS]
+_LEAK_RES = [label_word_pattern((tok,)) for tok in LEAK_TOKENS]
 
 
 def _audit_id(scenario_id: str, index: int) -> str:

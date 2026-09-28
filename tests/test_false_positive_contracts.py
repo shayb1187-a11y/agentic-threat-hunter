@@ -33,7 +33,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from _builders import at, ctrl, failures, logon, net, proc, telemetry
+from _builders import at, ctrl, estate, failures, logon, net, proc, telemetry
 from ath.hunting.base import all_detectors, get_detector
 from ath.hunting.finding import Severity
 from ath.telemetry.loader import Telemetry
@@ -259,6 +259,58 @@ FP_CASES: tuple[Case, ...] = (
         proc("sc.exe", "sc stop SentinelAgent", "msiexec.exe", user="SYSTEM")]), "fires"),
     Case("ATH-012", 3, "Security products restarting", lambda: telemetry(procs=[
         proc("MpCmdRun.exe", r'"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24\MpCmdRun.exe" -SignatureUpdate', "MsMpEng.exe", user="SYSTEM")]), "silent"),
+    # ---------------------------------------------------------------- ATH-013
+    # Each case is one image on one of six hosts, against estate() background where every
+    # path runs everywhere (median share 100%) -- so the rule fires on all five, and what
+    # is pinned is the grade: none of these reaches HIGH, because none imitates a system
+    # binary name. Firing is the declared cost; suppression would be the defect.
+    Case("ATH-013", 0, "Per-user installers and updaters", lambda: telemetry(procs=estate() + [
+        proc("SyncClientUpdater.exe", "SyncClientUpdater.exe /silent", "explorer.exe", device="WS03", user="user03",
+             path=r"C:\Users\user03\AppData\Local\Microsoft\OneDrive\StandaloneUpdater\SyncClientUpdater.exe",
+             signer="Microsoft Corporation")]), "fires:not_high",
+        "declared publisher: fires at LOW, never suppressed"),
+    Case("ATH-013", 1, "Portable tools run straight", lambda: telemetry(procs=estate() + [
+        proc("procviewer64.exe", "procviewer64.exe -accepteula", "explorer.exe", device="WS02", user="user02",
+             path=r"C:\Users\user02\Downloads\ProcViewer\procviewer64.exe",
+             signer="Sysinternals - www.sysinternals.com")]), "fires:not_high"),
+    Case("ATH-013", 2, "Installer bootstrappers", lambda: telemetry(procs=estate() + [
+        proc("setup_7c1e.exe", "setup_7c1e.exe /quiet", "msiexec.exe", device="WS04", user="user04",
+             path=r"C:\Users\user04\AppData\Local\Temp\setup_7c1e.exe")]), "fires:not_high",
+        "no version info at all: MEDIUM, the same grade an implant without one gets"),
+    Case("ATH-013", 3, "Developer tooling and build outputs", lambda: telemetry(procs=estate() + [
+        proc("buildhelper.exe", "buildhelper.exe --watch", "Code.exe", device="WS05", user="user05",
+             path=r"C:\Users\user05\AppData\Local\Programs\ExampleIDE\tools\buildhelper.exe",
+             signer="Example Tools Inc.")]), "fires:not_high"),
+    Case("ATH-013", 4, "Small estates", lambda: telemetry(procs=estate(hosts=3) + [
+        proc("reportgen.exe", "reportgen.exe", "explorer.exe", device="WS01", user="user01",
+             path=r"C:\ProgramData\ExampleReports\reportgen.exe", signer="Example Reports")]), "fires:not_high",
+        "one of three hosts is 33%, under half the 100% median; on two hosts (50%) it would not be"),
+    # ---------------------------------------------------------------- ATH-014
+    Case("ATH-014", 0, "Backup and disaster-recovery", lambda: telemetry(procs=[
+        proc("reg.exe", r"reg.exe save HKLM\SYSTEM D:\Backups\nightly\system.hiv /y", "BackupAgent.exe", user="svc_backup")]), "fires"),
+    Case("ATH-014", 1, "Samba administrators auditing", lambda: telemetry(procs=[
+        proc("ssh.exe", 'ssh admin@files01 "pdbedit -L -v"', "cmd.exe", user="adm_sarah",
+             path=r"C:\Windows\System32\OpenSSH\ssh.exe")]), "silent",
+        "listing accounts without the NT-hash flag is not matched"),
+    Case("ATH-014", 2, "IT support capturing an LSASS", lambda: telemetry(procs=[
+        proc("procdump64.exe", r"procdump64.exe -accepteula -ma lsass.exe C:\Temp\lsass.dmp", "cmd.exe", user="adm_sarah")]), "fires"),
+    Case("ATH-014", 3, "Red-team exercises", lambda: telemetry(procs=[
+        proc("reg.exe", r"reg.exe save HKLM\SAM C:\Users\Public\s.hiv", "cmd.exe", user="redteam")]), "fires"),
+    # ---------------------------------------------------------------- ATH-015
+    Case("ATH-015", 0, "Software installers and login scripts", lambda: telemetry(procs=[
+        proc("reg.exe", r'reg.exe add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v ExampleAgent /t REG_SZ /d "C:\Program Files\Example\agent.exe" /f',
+             "msiexec.exe", user="SYSTEM")]), "fires:not_high",
+        "target under Program Files: MEDIUM"),
+    Case("ATH-015", 1, "Uninstallers removing", lambda: telemetry(procs=[
+        proc("reg.exe", r'reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v ExampleTray /f',
+             "unins000.exe")]), "fires:not_high"),
+    Case("ATH-015", 2, "Per-user applications", lambda: telemetry(procs=[
+        proc("schtasks.exe", r'schtasks.exe /create /tn ExampleSyncUpdate /sc daily /tr "C:\Users\jdoe\AppData\Local\ExampleSync\update.exe" /f',
+             "SyncClient.exe")]), "fires",
+        "a user-writable task action is exactly what the rule keys on: HIGH, a documented cost"),
+    Case("ATH-015", 3, "Administrators configuring kiosk", lambda: telemetry(procs=[
+        proc("reg.exe", r'reg.exe add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce /v Kiosk /d "C:\Program Files\KioskShell\shell.exe"',
+             "cmd.exe", user="adm_sarah")]), "fires:not_high"),
     # ---------------------------------------------------------------- AWS-001
     Case("AWS-001", 0, "Routine onboarding", lambda: telemetry(ctrls=[
         ctrl("ops_bob", "attach", "iam:user-policy", "new_dev", target_actor="new_dev", role_ref="arn:aws:iam::aws:policy/PowerUserAccess", device="aws:123/us-east-1", source="cloudtrail_mgmt"),

@@ -1,0 +1,41 @@
+// =====================================================================================
+// ATH-015 : Autorun persistence change via command line
+// Severity: HIGH when an added autorun starts something from a user-writable path;
+//           MEDIUM for other additions and for deletions
+// Pandas  : src/ath/hunting/rules/persistence_rules.py :: AutorunPersistenceChange
+// ATT&CK  : T1547.001 Registry Run Keys / Startup Folder (gated: reg.exe on Run/RunOnce)
+//           T1053.005 Scheduled Task (gated: schtasks /create, user-writable action)
+//
+// MATCHED: reg add|delete on ...\CurrentVersion\Run, RunOnce or RunOnceEx (HKCU/HKLM),
+// with the key ending there (RunMRU, RunServices, Run\sub do not match); schtasks /create
+// whose /tr action is in AppData, Temp, Downloads, Users\Public or ProgramData (or a
+// %TEMP%-style variable). A task running System32 or Program Files code is maintenance.
+//
+// WHAT THIS CANNOT SEE. Registry events (Sysmon 12/13/14; Defender DeviceRegistryEvents)
+// are unmapped in ATH's canonical schema, so a Run value written through the API is
+// invisible to the pandas rule. In Defender the registry-event query below is the
+// stronger detection -- shown, as ATH-004 shows its handle query, not claimed.
+// =====================================================================================
+
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| extend cmd = tolower(ProcessCommandLine)
+| extend Mechanism = case(
+    cmd matches regex @"\breg(\.exe)?""?\s+(add|delete)\s+""?(hkcu|hklm|hkey_current_user|hkey_local_machine)\\[^""\s]*\\currentversion\\(runonceex|runonce|run)([""\s]|$)",
+        "registry_run_key",
+    cmd matches regex @"\bschtasks(\.exe)?""?\s+.*?/create\b"
+        and cmd matches regex @"/tr\s+.*(\\appdata\\|\\temp\\|\\downloads\\|\\users\\public\\|\\programdata\\|%temp%|%tmp%|%appdata%|%localappdata%|%public%|%programdata%)",
+        "scheduled_task",
+    "")
+| where Mechanism != ""
+| summarize Mechanisms = make_set(Mechanism), Commands = make_set(ProcessCommandLine, 8),
+            Events = make_set(ReportId, 16), FirstSeen = min(Timestamp)
+    by DeviceName, AccountName
+
+// Registry-event variant (not ingested by ATH; reference only):
+// DeviceRegistryEvents
+// | where RegistryKey matches regex @"(?i)\\CurrentVersion\\Run(Once(Ex)?)?$"
+// | where ActionType in ("RegistryValueSet", "RegistryValueDeleted")
+
+// pandas equivalent: _describe(row) returns the Run-key change or the user-writable
+//   schtasks action; changes are grouped per (device, user) like ATH-012.

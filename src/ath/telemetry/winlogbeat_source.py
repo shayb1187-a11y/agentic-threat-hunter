@@ -20,7 +20,11 @@ Three event classes, chosen because they are the three canonical tables:
   ``Company`` (a string the binary makes about itself), never an Authenticode verdict,
   and the two are not the same claim. ``signer`` carries ``Company`` for the same reason
   the Defender adapter carries ``ProcessVersionInfoCompanyName`` -- as a label, marked
-  unverified.
+  unverified. This adapter **never sets a real signature status**: every process row
+  is ``unknown``, so any consumer comparing statuses must treat ``unknown`` as "not
+  evaluated" rather than "not validly signed" (see
+  :meth:`ath.environment.model.EnvironmentModel.identity_conflict`, which once read it
+  the second way and fired on ``cmd.exe`` everywhere).
 * **Sysmon event 3 (network connection)** -> ``network``. ``destination.ip`` / ``port``,
   ``network.transport``, ``network.direction`` (Winlogbeat derives it from Sysmon's
   ``Initiated``), the owning ``process.name`` / ``pid``. No URL: Sysmon 3 sees sockets.
@@ -86,6 +90,12 @@ from ath.telemetry.normalize import (
     parse_event_time,
 )
 from ath.telemetry.source import NormalizationIssue, SourceLoadResult, TelemetrySource
+from ath.telemetry.winevent_layout import (
+    WINLOGBEAT_ECS,
+    first_record,
+    refuse_foreign_layout,
+    refuse_unrouted,
+)
 
 logger = get_logger(__name__)
 
@@ -217,10 +227,18 @@ class WinlogbeatSource(TelemetrySource):
                 telemetry=TELEMETRY_NAME,
             )
             admissions.append(admission)
+            if not admission.admitted:
+                # A sidecar is refused quietly; Windows telemetry in another layout is not.
+                refuse_foreign_layout(self.name, path.name, first_record(_open_lines(path)), WINLOGBEAT_ECS)
+                continue
+            records = routed = 0
+            sample: Any = None
+            file_unmapped: Counter[str] = Counter()
             for line_number, line in numbered:
                 if not line.strip():
                     continue
                 rows_read += 1
+                records += 1
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError as exc:
@@ -235,6 +253,7 @@ class WinlogbeatSource(TelemetrySource):
                         raw_reference=f"{path.name}#line={line_number}",
                     ))
                     continue
+                sample = record if sample is None else sample
 
                 channel = str(_get(record, "winlog.channel") or "")
                 event_id = _int_or_na(_get(record, "winlog.event_id", _get(record, "event.code")))
@@ -250,13 +269,18 @@ class WinlogbeatSource(TelemetrySource):
                     row, issue = _logon_row(record, reference, success=(event_id == 4624))
                     target = logon_rows
                 else:
-                    unmapped[f"{channel or '<no channel>'}:{event_id if event_id is not pd.NA else '?'}"] += 1
+                    key = f"{channel or '<no channel>'}:{event_id if event_id is not pd.NA else '?'}"
+                    unmapped[key] += 1
+                    file_unmapped[key] += 1
                     continue
+                routed += 1
 
                 if issue is not None:
                     issues.append(issue)
                 if row is not None:
                     target.append(row)
+            # An admitted file that routes nothing is a wrong loader, not a quiet export.
+            refuse_unrouted(self.name, path.name, records, routed, sample, dict(file_unmapped), WINLOGBEAT_ECS)
 
         for prefix, rows in (("process", process_rows), ("network", network_rows), ("logon", logon_rows)):
             for position, row in enumerate(rows, start=1):

@@ -20,6 +20,7 @@ its current behavior; milestone reports preserve the experiments that informed i
 | [Authentication-to-execution evaluation](auth-execution-evaluation.md) | Synthetic pilot (operational-v2 to v5), frozen protocol, results, and Colab instructions; dev evidence only |
 | [Investigation workflow](workflow.md) | `ath workflow run`: checkpointed telemetry → seed → investigation → Markdown/HTML report, batch runs, resume |
 | [Real-case evaluation](real-case-evaluation.md) | Sealed bundles from externally labelled telemetry, analyst-seeded mode, holdout protocols, attempt stubs |
+| [Recording benign Sysmon telemetry](recording-benign-sysmon.md) | How to record ordinary Windows use on a VM for holdout-v2, and the export script |
 
 ## Research record
 

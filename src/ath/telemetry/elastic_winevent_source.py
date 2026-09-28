@@ -24,12 +24,15 @@ No field here is invented. Where this layout carries no equivalent of a canonica
 column -- there is no code-signing verdict anywhere in it, only a version-info company
 string -- the column is left empty and the signature status is ``unknown``, exactly as
 the Winlogbeat reader does. Manufacturing a "signed" verdict from a ``Company`` field
-would be worse than having none, because a later rule would trust it.
+would be worse than having none, because a later rule would trust it. The consequence
+for consumers: this loader **never sets a real signature status**, so ``unknown`` on
+every row is the absence of a verdict, never a verdict of "unsigned".
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +53,7 @@ from ath.schema import (
 from ath.telemetry.admission import FileAdmission, admit_lines
 from ath.telemetry.normalize import coerce_validate_and_quarantine, parse_event_time
 from ath.telemetry.source import NormalizationIssue, SourceLoadResult, TelemetrySource
+from ath.telemetry.winevent_layout import HELK, first_record, refuse_foreign_layout, refuse_unrouted
 from ath.telemetry.winlogbeat_source import LOGON_FAILURE_REASONS
 
 logger = get_logger(__name__)
@@ -81,14 +85,23 @@ def _int_or_na(value: Any) -> Any:
         return pd.NA
 
 
+_IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
 def _short_host(value: Any) -> str:
     """``desktop-4pvps6e.phoenix.local`` -> ``desktop-4pvps6e``.
 
     Hosts appear both fully qualified and short across these corpora, and correlation
     keys on the device name; leaving both forms in circulation would split one machine
     into two and quietly halve every per-host measurement.
+
+    An address is kept whole: cut at the first dot, ``10.0.1.4`` would become a "host"
+    named ``10`` (the same defect fixed in the flat Windows loader).
     """
-    return _text(value).split(".", 1)[0].lower()
+    text = _text(value)
+    if _IPV4.match(text) or ":" in text:
+        return text.lower()
+    return text.split(".", 1)[0].lower()
 
 
 def _account(record: dict[str, Any]) -> str:
@@ -195,15 +208,26 @@ class ElasticWinEventSource(TelemetrySource):
                 telemetry=TELEMETRY_NAME, unwrap=_unwrap,
             )
             admissions.append(admission)
+            if not admission.admitted:
+                # A sidecar is refused quietly; Windows telemetry in another layout is not.
+                refuse_foreign_layout(self.name, path.name, first_record(_open_lines(path)), HELK)
+                continue
+            records = routed = 0
+            sample = None
+            file_unmapped: dict[str, int] = {}
             for line_number, record in _iter_records(path.name, numbered, issues):
                 rows_read += 1
+                records += 1
+                sample = record if sample is None else sample
                 channel = _text(record.get("_channel")).lower()
                 event_id = _text(record.get("event_id"))
                 table = EVENT_ROUTING.get((channel, event_id))
                 if table is None:
                     key = f"{channel}/{event_id}"
                     unmapped[key] = unmapped.get(key, 0) + 1
+                    file_unmapped[key] = file_unmapped.get(key, 0) + 1
                     continue
+                routed += 1
 
                 reference = f"{path.name}:{record.get('_doc_id') or line_number}"
                 row, issue = _build(record, table, reference, event_id, self.name)
@@ -211,6 +235,8 @@ class ElasticWinEventSource(TelemetrySource):
                     issues.append(issue)
                     continue
                 rows[table].append(row)
+            # An admitted file that routes nothing is a wrong loader, not a quiet export.
+            refuse_unrouted(self.name, path.name, records, routed, sample, file_unmapped, HELK)
 
         tables: dict[str, pd.DataFrame] = {}
         for event_type in rows:

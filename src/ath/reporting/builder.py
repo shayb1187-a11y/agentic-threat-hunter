@@ -24,6 +24,7 @@ from ath.agent.state import InvestigationState
 from ath.reporting.models import EvidenceAppendixEntry, RecommendedAction, Report
 from ath.reporting.verdict import (
     build_investigation_tree,
+    build_operational,
     build_reasoning_summary,
     build_verdict,
     case_title,
@@ -101,9 +102,10 @@ def build_report(
         evidence_verification=state.investigation.get("evidence_verification", {}),
         title=title,
         verdict=build_verdict(state, model=model, triage_disposition=triage_disposition),
-        investigation_tree=build_investigation_tree(state, title),
+        investigation_tree=build_investigation_tree(state, title, telemetry),
         reasoning_summary=build_reasoning_summary(state),
         elapsed_seconds=float(elapsed) if elapsed is not None else None,
+        operational=build_operational(state),
     )
 
 
@@ -328,14 +330,40 @@ def _build_evidence_appendix(
         return ()
     unified = telemetry.unified()
     rows = unified[unified["event_id"].isin(event_ids)].sort_values("timestamp")
+    images = _process_images(telemetry, event_ids)
     return tuple(
         EvidenceAppendixEntry(
             event_id=row["event_id"], timestamp=row["timestamp"],
             device=row["device"], user=row["user"], summary=row["summary"],
             source=row.get("source", ""),
+            **images.get(str(row["event_id"]), {}),
         )
         for _, row in rows.iterrows()
     )
+
+
+def _process_images(telemetry: Telemetry, event_ids) -> dict[str, dict[str, str]]:
+    """Image path, path class and company of each cited process row that records them."""
+    from ath.agent.path_class import path_class
+
+    procs = telemetry.processes
+    if procs.empty:
+        return {}
+    out = {}
+    for row in procs[procs["event_id"].astype(str).isin({str(e) for e in event_ids})].to_dict("records"):
+        image = _recorded(row.get("file_path"))
+        company = _recorded(row.get("signer"))
+        if image or company:
+            out[str(row["event_id"])] = {"image": image, "path_class": path_class(image) if image else "",
+                                         "company": company}
+    return out
+
+
+def _recorded(value) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text in ("nan", "None", "NaT", "<NA>") else text
 
 
 def _extract_quoted(text: str) -> str | None:

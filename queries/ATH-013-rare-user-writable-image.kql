@@ -1,0 +1,46 @@
+// =====================================================================================
+// ATH-013 : Executable run from a user-writable path that is rare in this environment
+// Severity: MEDIUM; HIGH for a Windows system binary name (or a near miss) outside
+//           \Windows\; LOW for a declared per-user publisher (self-declared, unverified)
+// Pandas  : src/ath/hunting/rules/image_rules.py :: RareUserWritableImage
+// ATT&CK  : T1204.002 Malicious File (gated: launched by explorer.exe)
+//           T1036.005 Match Legitimate Resource Name or Location (gated: look-alike)
+//
+// TWO CONDITIONS, BOTH RELATIVE. User-writable alone fires on every OneDrive/Teams
+// updater; rarity alone fires on every one-off admin tool in System32. The rarity bar is
+// the environment's own median: a path is rare when it ran on fewer than half as many
+// hosts as the median image path (HuntConfig.rare_image_median_ratio = 0.5). Never an
+// absolute host count.
+//
+// Paths are compared with the user-profile segment replaced by '*', so one per-user
+// install on thirty profiles is one common path, not thirty rare ones.
+//
+// WHAT THIS CANNOT SEE. On one host every path is on 100% of hosts: rarity is
+// unmeasurable and the rule is silent. Desktop/Documents are not classed user-writable.
+// Defender carries a signature verdict that Sysmon 1 does not; the pandas rule reads only
+// the self-declared company string and says so in every finding.
+// =====================================================================================
+
+let window = 7d;
+let procs = DeviceProcessEvents
+    | where Timestamp > ago(window)
+    | extend PathKey = replace_regex(tolower(FolderPath), @"^([a-z]:)?\\users\\[^\\]+\\", @"c:\\users\\*\\");
+let hosts = toscalar(procs | summarize dcount(DeviceName));
+let shares = procs
+    | summarize Hosts = dcount(DeviceName) by PathKey
+    | extend Share = todouble(Hosts) / hosts;
+let median_share = toscalar(shares | summarize percentile(Share, 50));
+procs
+| where PathKey matches regex @"\\(appdata|temp|downloads|programdata)\\|\\users\\public\\"
+| join kind=inner (shares) on PathKey
+| where hosts >= 2 and Share < 0.5 * median_share
+| summarize arg_min(Timestamp, *), Executions = count() by DeviceName, PathKey
+| project Timestamp, DeviceName, AccountName, FileName, FolderPath, Share, median_share,
+          InitiatingProcessFileName, ProcessVersionInfoCompanyName, Executions, ReportId
+// The look-alike grading (edit distance <= 2, <= 1 for names of five letters or fewer,
+// against svchost/services/lsass/csrss/winlogon/spoolsv/taskhostw/dllhost/rundll32/
+// conhost/explorer) is done in pandas; KQL has no edit-distance operator.
+
+// pandas equivalent: image_path_prevalence() counts hosts per profile_neutral_path();
+//   a user-writable path fires when prevalence.is_rare(path, 0.5), one finding per
+//   (device, path), citing the first execution, its parent row and a child count.

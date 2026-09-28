@@ -332,9 +332,11 @@ def test_security_4688_is_not_routed_by_either_windows_adapter(tmp_path: Path) -
 
     elastic_dir = tmp_path / "elastic"
     elastic_dir.mkdir()
+    # A routed network record rides along: a file that routes nothing is now refused
+    # outright (see test_zero_row_admission.py), which would hide the 4688 question.
     elastic = _load_elastic(elastic_dir, _elastic_record(
         _channel="security", event_id="4688", NewProcessId="0x1210",
-    ))
+    ), _elastic_record(event_id="3", dst_ip_addr="192.0.2.1"))
     assert elastic.tables[EVENT_PROCESS].empty
     assert "security/4688" in elastic.unmapped
 
@@ -343,6 +345,9 @@ def test_security_4688_is_not_routed_by_either_windows_adapter(tmp_path: Path) -
     beat = _load_winlogbeat(winlogbeat_dir, _winlogbeat_record(
         winlog={"channel": "Security", "event_id": 4688, "record_id": 3,
                 "event_data": {"NewProcessId": "0x1210"}},
+    ), _winlogbeat_record(
+        winlog={"channel": "Microsoft-Windows-Sysmon/Operational", "event_id": 3, "record_id": 4},
+        destination={"ip": "192.0.2.1"},
     ))
     assert beat.tables[EVENT_PROCESS].empty
     assert "Security:4688" in beat.unmapped
