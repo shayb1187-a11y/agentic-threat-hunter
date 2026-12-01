@@ -1,0 +1,50 @@
+# Two containers on a network with no route to the internet.
+#   agent: the coding agent. It can only reach 'proxy'.
+#   proxy: squid with the allowlist in squid.conf. It is the only way out.
+services:
+  proxy:
+    image: ubuntu/squid:latest
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    networks:
+      - egress
+      - internal
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: ..
+      dockerfile: sandbox/Dockerfile
+    depends_on:
+      - proxy
+    networks:
+      - internal          # no external route; reaches the proxy only
+    environment:
+      AGENT_REPO_URL: ${AGENT_REPO_URL:?set AGENT_REPO_URL to your one repository}
+    secrets:
+      - github_token      # fine-grained token, scoped to that one repository
+      - claude_token      # output of `claude setup-token`
+    stdin_open: true
+    tty: true
+    read_only: true
+    tmpfs:
+      # Whole home is writable scratch (Claude Code writes ~/.claude*). Lost on exit by design.
+      - /home/agent:uid=1000,gid=1000
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
+
+networks:
+  internal:
+    internal: true        # Docker blocks all routes out of this network
+  egress:
+    driver: bridge
+
+secrets:
+  github_token:
+    file: ./secrets/github_token
+  claude_token:
+    file: ./secrets/claude_token

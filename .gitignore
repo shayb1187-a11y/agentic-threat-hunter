@@ -52,3 +52,6 @@ reports/m19/ablation/scripted/arm_B.json
 
 # `ath demo` default output folder
 ath-demo-output/
+
+# Sandbox credentials (tokens for the agent container)
+sandbox/secrets/
