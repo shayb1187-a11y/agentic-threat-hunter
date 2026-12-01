@@ -28,6 +28,7 @@ services:
     tty: true
     read_only: true
     tmpfs:
+      - /tmp:uid=1000,gid=1000
       # Whole home is writable scratch (Claude Code writes ~/.claude*). Lost on exit by design.
       - /home/agent:uid=1000,gid=1000
     cap_drop:
